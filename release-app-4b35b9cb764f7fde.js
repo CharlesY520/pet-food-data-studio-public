@@ -72,7 +72,16 @@
     const denominatorKey = key === 'animalIngredient' ? 'animalIngredientDenominator' : 'animalProteinDenominator';
     const unit = inputs?.[unitKey] || 'unknown';
     const denominator = inputs?.[denominatorKey] || 'unknown';
-    const match = source.normalize('NFKC').match(/^\s*(\d+(?:\.\d+)?)\s*(%)?\s*$/);
+    const normalized = source.normalize('NFKC');
+    const bound = normalized.match(/^\s*(≥|>=|>|≤|<=|<)\s*(\d+(?:\.\d+)?)\s*%\s*(?:\((?:配料计算|品牌标示)[^()]*\))?\s*$/);
+    if (bound) {
+      const value = Number(bound[2]);
+      if (value > 100) return {key, label: labels[key], value: null, status: 'conflict', comparable: false, raw: source, unit, denominator};
+      const sign = ({'>=':'≥','<=':'≤'})[bound[1]] || bound[1];
+      return {key, label: labels[key], value, comparatorText: sign, comparator: comparator[sign], status: sign === '≥' || sign === '>' ? 'lower_bound' : 'upper_bound',
+        comparable: false, raw: source, unit: '%', denominator, basis: 'unknown'};
+    }
+    const match = normalized.match(/^\s*(\d+(?:\.\d+)?)\s*(%)?\s*(?:\(品牌标示[^()]*\))?\s*$/);
     if (!source) return {key, label: labels[key], value: null, status: 'missing', comparable: false, raw: source, unit, denominator};
     if (!match) return {key, label: labels[key], value: null, status: 'raw_only', comparable: false, raw: source, unit, denominator};
     const rawValue=Number(match[1]);
@@ -110,7 +119,7 @@
     if (!mode) return true;
     if (mode === 'unknown') return !metric.comparable;
     if (mode === 'bounded') return metric.comparable && (metric.comparator === 'le' || metric.comparator === 'eq') && inRange(metric.value, low, high);
-    if (mode === 'declared') return metric.value !== null && inRange(metric.value, low, high);
+    if (mode === 'declared') return metric.value !== null && !['lower_bound','upper_bound'].includes(metric.status) && inRange(metric.value, low, high);
     if (mode === 'comparable') return metric.comparable && inRange(metric.value, low, high);
     return true;
   }
@@ -128,7 +137,7 @@
     if (metric.value === null) return `原文：${metric.raw || '未记录'}（${metric.status === 'partial' ? '口径不完整' : '暂不可比'}）`;
     const suffix = metric.unit && metric.unit !== 'unknown' ? metric.unit : '';
     const basisText = metric.basis === 'dry_matter' ? '干物质' : metric.basis === 'as_fed' ? '原物' : '基准未标明';
-    return `${metric.comparatorText || ''}${metric.value}${suffix} · ${basisText}${metric.status === 'lower_bound' ? ' · 最低保证值' : ''}`;
+    return `${metric.comparatorText || ''}${metric.value}${suffix} · ${basisText}${metric.status === 'lower_bound' ? ' · 下限' : metric.status === 'upper_bound' ? ' · 上限' : ''}`;
   }
 
   function rowSummary(product) {
@@ -198,7 +207,14 @@
   const clean = raw => String(raw ?? '').normalize('NFKC').trim();
   const missing = (raw = '', reason = '未记录') => ({value:null,raw,reason,unit:'',comparator:'',basis:'',group:''});
   function sortValue(product, d) {
-    if (d.type !== 'text') return metric(product,d.key);
+    if (d.type !== 'text') {
+      const result = metric(product,d.key);
+      // A lower bound cannot be ranked as an exact share. Keep the value for
+      // display but put it with unavailable values during sorting.
+      if (d.key === 'animalIngredient' && ((result.comparator && result.comparator !== '=') || ratioLimit(product,d.key)))
+        return missing(result.raw, '下限不作精确值排序');
+      return result;
+    }
     const sourceFields = {core:'coreRaw',productionMode:'productionMode',factory:'factoryName'};
     const value = clean(sourceFields[d.key] ? getQuery()?.[sourceFields[d.key]](product) : d.key === 'function'
       ? (getQuery()?.functionValueSummary(product) || product.details?.function_raw || product.functionRaw)
@@ -261,7 +277,7 @@
       if (m.comparable) return {value:m.value,unit:'%',raw:m.raw,group:'%',comparator:'',basis:'口径已记录'};
     }
     const raw = d.field.endsWith('_raw') ? product.details?.[d.field] : product[d.field];
-    const match = clean(raw).match(/^(>=|<=|≥|≤|>|<|=)?\s*(\d+(?:\.\d+)?)\s*(%)?$/);
+    const match = clean(raw).match(/^(>=|<=|≥|≤|>|<|=)?\s*(\d+(?:\.\d+)?)\s*(%)?\s*(?:\((?:配料计算|品牌标示)[^()]*\))?$/);
     if (!match) return missing(clean(raw),clean(raw) ? '范围或非单值，未取数' : '未记录');
     if (!Number.isFinite(Number(match[2]))) return missing(clean(raw),'数值无效');
     const rawValue = Number(match[2]);
@@ -269,13 +285,44 @@
     const value = isRatioPercent && !match[3] && rawValue >= 0 && rawValue <= 1 ? rawValue * 100 : rawValue;
     const unit = d.unit || (isRatioPercent || match[3] ? '%' : '原始数值');
     const rawComparator = ['protein','fat'].includes(key) ? clean(product.details?.[key+'_raw']).match(/^(>=|<=|≥|≤|>|<|=)/)?.[1] : '';
+    const current = product.analysisInputState === 'current' ? product.analysisInputs : null;
+    const savedComparator = key === 'protein' ? current?.proteinComparator : key === 'fat' ? current?.fatComparator : null;
+    const savedSign = {ge:'≥',le:'≤',eq:'='}[savedComparator] || '';
     return {value,unit,raw:clean(raw),group:unit,
-      comparator:({'<=':'≤','>=':'≥'})[match[1] || rawComparator] || match[1] || rawComparator || '',
+      comparator:({'<=':'≤','>=':'≥'})[match[1] || rawComparator] || match[1] || rawComparator || savedSign,
       basis:d.unit ? '' : isRatioPercent ? '分母/方法待明确' : match[3] ? '分母/方法待明确' : '单位/分母待明确'};
   }
   function display(m) {
     if (m.value === null) return m.reason;
     return (m.comparator || '') + Number(m.value.toFixed(5)) + (m.unit === '原始数值' ? '' : m.unit === '%' ? '%' : ' '+m.unit);
+  }
+  // 页面原文明确写了下限（如「≥75%动物性原料、添加量≥」）时，展示沿用原文符号。
+  // 字段本身仍只存点值；不给页面没标注的产品加符号，也不让排序或数值比较吃这个符号。
+  const ratioLimitPatterns = {
+    animalIngredient: /(≥|＞|>)\s*(\d+(?:\.\d+)?)\s*%\s*(?:的)?动物性(?:原料|成分)/,
+    animalProtein: /(≥|＞|>)\s*(\d+(?:\.\d+)?)\s*%\s*(?:的)?动物性?(?:来源)?蛋白/
+  };
+  function ratioLimit(product, key) {
+    const pattern = ratioLimitPatterns[key];
+    if (!pattern) return '';
+    const claims = clean(product?.details?.marketing_claims_raw ?? product?.marketingClaimsRaw);
+    const hit = claims.match(pattern);
+    if (!hit) return '';
+    const m = metric(product, key);
+    // 页面声称的数字要与记录值对得上才把符号挂在该值上；对不上宁可不标，避免错配。
+    if (m.value === null || Math.abs(Number(hit[2]) - Number(m.value)) > 0.5) return '';
+    return hit[1] === '≥' ? '≥' : '>';
+  }
+  function ratioSource(product, key) {
+    if (key !== 'animalIngredient') return '';
+    const raw = clean(product?.details?.animal_ingredient_ratio_raw);
+    if (/^(?:≥|>=)\s*\d+(?:\.\d+)?\s*%\s*\(配料计算[^()]*\)$/.test(raw)) return '配料计算';
+    if (/^(?:≥|>=|>|≤|<=|<|=)?\s*\d+(?:\.\d+)?\s*%\s*\(品牌标示[^()]*\)$/.test(raw)) return '品牌标示';
+    if (product?.sourceNotes?.state !== 'current') return '';
+    const note = product.sourceNotes.notes?.['补充信息']?.find(item => item['标题'] === '动物性原料比例计算');
+    const recorded = clean(note?.['原文']).match(/^(≥|>=)\s*(\d+(?:\.\d+)?)\s*%/);
+    const actual = raw.match(/^(≥|>=)\s*(\d+(?:\.\d+)?)\s*%$/);
+    return recorded && actual && Number(recorded[2]) === Number(actual[2]) ? '配料计算' : '';
   }
   function sortRows(rows, key, secondary = '') {
     const copy = [...rows], d = validSort(key) ? sortDefinition(key) : null;
@@ -299,7 +346,7 @@
     return definitions.map(d => ({...d,count:products.filter(p => metric(p,d.key).value !== null).length,
       value:d.key+'-'+direction})).filter(d => d.count > 0 || d.key === selected);
   }
-  return {definitions,textDefinitions,validSort,definition,sortDefinition,metric,display,sortRows,options,splitGuarantees};
+  return {definitions,textDefinitions,validSort,definition,sortDefinition,metric,display,ratioLimit,ratioSource,sortRows,options,splitGuarantees};
 });
 
 
@@ -321,6 +368,7 @@
     if (!Array.isArray(products) || products.length < 2 || products.length > 6 ||
         products.some(p => !p || typeof p !== 'object' || Array.isArray(p))) return [];
     const names = products.map((p, i) => {
+      if(p.presentation?.title)return [p.brand,p.presentation.title].filter(Boolean).join(' · ');
       const name = known(p.product), brand = known(p.brand), flavor = known(p.flavor);
       return [brand && !name.includes(brand) ? brand : '', name || known(p.skuId) || `产品${i + 1}`,
         flavor && !name.includes(flavor) ? flavor : ''].filter(Boolean).join(' · ');
@@ -396,9 +444,16 @@
       .filter(key => retain(sameMetric(products.map(p => read(p,key))),'animalRatios')) : [];
     const ratios = products.map(p => ratioKeys.map(key => read(p, key)));
     if (ratios.some(pair => pair.some(m => m.value !== null || m.raw))) {
-      add('animalRatios', '动物性占比', `${entries(ratios.map(pair => pair.map((m, i) =>
-        `${ratioKeys[i] === 'animalProtein' ? '动物性蛋白' : '动物性原料'} ${m.value === null ? (m.raw ? '记录无法取单值' : '未记录') : sorting.display(m)}`
-      ).join('、')))}。原料占比与蛋白占比的分母不同，不能互换或排名；跨产品分母未核对，百分比显示不代表同口径。`);
+      let limited = false;
+      const ratioText = ratios.map((pair, pi) => pair.map((m, i) => {
+        const limit = m.value === null ? '' : sorting.ratioLimit(products[pi], ratioKeys[i]);
+        if (limit || m.comparator) limited = true;
+        const rendered = m.value === null ? (m.raw ? '记录无法取单值' : '未记录') : (m.comparator ? '' : limit) + sorting.display(m);
+        const source = sorting.ratioSource?.(products[pi], ratioKeys[i]) || '';
+        const origin = source ? `（${source}）` : '';
+        return `${ratioKeys[i] === 'animalProtein' ? '动物性蛋白' : '动物性原料'} ${rendered}${origin}`;
+      }).join('、'));
+      add('animalRatios', '动物性占比', `${entries(ratioText)}。原料占比与蛋白占比的分母不同，不能互换或排名；跨产品分母未核对，百分比显示不代表同口径。${limited ? '标「≥」或「>」者为标示或配料计算的下限，不是精确值。' : ''}`);
     }
     const studies = products.map(p => known(p.details?.feeding_study_raw ?? p.feedingStudyRaw));
     if (enabled('feedingStudy') && studies.some(Boolean) && retain(studies.every(Boolean) && equal(studies),'feedingStudy')) {
@@ -584,6 +639,15 @@
     const selected = q?.function, evidence = [], denied = new Set();
     // Never use brand, ingredients, claims, stage or name history to infer positioning.
     const fields = [['产品名', p?.product], ['系列', p?.series]];
+    const productName = String(p?.product ?? '').trim();
+    const flavor = String(p?.flavor ?? p?.details?.flavor ?? '').trim();
+    const normalizeName = value => String(value ?? '').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+    // A distinct flavor/sales-option label is not itself product positioning.
+    // Some older rows copy the whole product name into flavor; that is not a
+    // separate flavor label, so keep the direct product-name evidence there.
+    // Apply the same exclusion to product and series matches.
+    const distinctFlavor = flavor && productName && normalizeName(flavor) !== normalizeName(productName) ? flavor : '';
+    const normalizedFlavor = normalizeName(distinctFlavor);
     for (const [key, pattern] of Object.entries(functionPatterns)) {
       if (selected && selected !== 'any' && selected !== key) continue;
       for (const [source, value] of fields) {
@@ -592,6 +656,8 @@
         if (functionReferences.test(raw) || (raw.match(/款|\bSKU\b/gi) || []).length > 1) continue;
         const quotes = [...raw.matchAll(/“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|'[^']*'/gu)];
         for (const hit of raw.matchAll(new RegExp(pattern.source, 'gi'))) {
+          if ((source === '产品名' || source === '系列') && normalizedFlavor
+            && normalizedFlavor.includes(normalizeName(hit[0]))) continue;
           if (quotes.some(quote => hit.index >= quote.index && hit.index < quote.index + quote[0].length)) continue;
           const before = raw.slice(0, hit.index).split(/[;；。！？\r\n|｜]/u).pop();
           const after = raw.slice(hit.index + hit[0].length).split(/[;；。！？\r\n|｜]/u)[0];
@@ -642,7 +708,9 @@
   }
   function functionValues(p) { if(p.publicDerived) return p.publicDerived.query.functionValues;
     const rawValues = [...new Set(functionRaw(p).split(/[,，;；、\n|｜]+/u).map(v => v.trim()).filter(Boolean))];
-    return rawValues.length ? rawValues : [...new Set(functions(p).map(key => functionLabels[key]).filter(Boolean))];
+    const aliases={'美毛护肤':'美毛健肤','美毛推荐':'美毛健肤','调理肠胃':'肠胃消化护理','肠胃健康':'肠胃消化护理','体重管理':'控重绝育','体态管理':'控重绝育','长肉肉推荐':'增重长肉','长肉增肌':'增重长肉'};
+    const values=rawValues.length ? rawValues : functions(p).map(key => functionLabels[key]).filter(Boolean);
+    return [...new Set(values.map(v=>aliases[v]||v))];
   }
   function functionValueSummary(p) { return functionValues(p).join(' / '); }
   function matchesFunctionValue(p, value) {
@@ -661,7 +729,7 @@
     return String(Object.hasOwn(p?.details || {}, 'production_mode_raw') ? p.details.production_mode_raw ?? '' : p?.productionMode ?? '').trim();
   }
   function factoryName(p) {
-    return String(Object.hasOwn(p?.details || {}, 'factory_name_raw') ? p.details.factory_name_raw ?? '' : p?.factoryName ?? '').trim();
+    return String(Object.hasOwn(p?.details || {}, 'factory_name_raw') ? p.details.factory_name_raw ?? '' : p?.factoryName ?? '').trim().replace(/[（(]待背标确认[)）]\s*$/, '').trim();
   }
   function matchesFactory(p, value) {
     const name = factoryName(p);
@@ -847,6 +915,7 @@
   }
   function points(rows, chart) { return rows.filter(p => Number.isFinite(p[chart.x]) && Number.isFinite(p[chart.y])); }
   function productLabel(p) {
+    if(p.presentation?.title)return p.presentation.title;
     return p.flavor && !p.product.includes(p.flavor) ? `${p.product} · ${p.flavor}` : p.product;
   }
   function priceLimit(rows, low = '', high = '') {
@@ -1262,10 +1331,10 @@
     if(n<1)throw new Error('字段出处按每行“字段名：位置”填写。');
     const label=line.slice(0,n).trim();if(!fields.some(f=>f[1]===label)||Object.hasOwn(out,label))throw new Error('字段出处名称未知或重复：'+label);
     out[label]=line.slice(n+1).trim();}return out;}
-  function fromForm(form,analysis){
+  function fromForm(form,analysis,supplements=[]){
     const get=k=>form.elements[k].value.trim();
     const draft={'版本':VERSION,'原文字段':Object.fromEntries(fields.map(([k,l])=>[l,get(k)||null])),
-      '来源':{'说明':get('intake_source'),'字段出处':parseRefs(get('intake_refs')),'待确认':get('intake_questions').split('\n').map(s=>s.trim()).filter(Boolean)},
+      '来源':{'说明':get('intake_source'),'字段出处':parseRefs(get('intake_refs')),'待确认':get('intake_questions').split('\n').map(s=>s.trim()).filter(Boolean),...(supplements.length?{'补充信息':supplements.map(x=>({...x}))}:{})},
       '分析口径':form.elements.analysisMode.value==='save'?{
         ...Object.fromEntries(Object.keys(analysis.INPUTS).map(k=>[k,get('analysis_'+k)])),
         energyKcalKg:get('analysis_energyKcalKg')===''?null:Number(get('analysis_energyKcalKg')),sourceText:get('analysis_sourceText')}:null,
@@ -1285,8 +1354,11 @@
     const factory=draft['原文字段']['工厂名称'];
     if (factory != null && (typeof factory !== 'string' || factory.length > 500)) throw new Error('工厂名称应为500字以内的文字，未知留空。');
     const notes=draft['来源']||{};
-    if(typeof notes!=='object'||Array.isArray(notes)||Object.keys(notes).some(k=>!['说明','字段出处','待确认'].includes(k))||
+    if(typeof notes!=='object'||Array.isArray(notes)||Object.keys(notes).some(k=>!['说明','字段出处','待确认','补充信息'].includes(k))||
        (notes['说明']!==undefined&&typeof notes['说明']!=='string')||notes['待确认']&&(!Array.isArray(notes['待确认'])||notes['待确认'].some(v=>typeof v!=='string')))throw new Error('来源结构不正确。');
+    const extra=notes['补充信息']||[];
+    const sections=['基本信息与定位','规格与参考价','营养成分与保证值','配料与添加剂','产品特点与工艺','检测与研究摘要','生产与原料来源','使用与保存'];
+    if(!Array.isArray(extra)||extra.some(x=>!x||typeof x!=='object'||Array.isArray(x)||Object.keys(x).some(k=>!['类别','标题','原文','出处','适用范围','目标板块'].includes(k))||typeof x['原文']!=='string'||!x['原文'].trim()||Object.values(x).some(v=>typeof v!=='string')||(x['目标板块']?.trim()&&!sections.includes(x['目标板块'].trim()))))throw new Error('补充信息须逐段填写分类、原文、出处与适用范围，目标板块须为固定板块。');
     const refs=notes['字段出处']||{};if(typeof refs!=='object'||Array.isArray(refs))throw new Error('字段出处须为对象。');
     for(const [l,v] of Object.entries(refs))if(!fields.some(f=>f[1]===l)||typeof v!=='string')throw new Error('字段出处不正确。');
     return draft;
@@ -1549,6 +1621,20 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function() {
   'use strict';
   const text = value => String(value ?? '').trim();
+  // Internal image identifiers belong to the evidence record, not consumer copy.
+  // Keep the surrounding facts and qualifications intact.
+  function consumerText(value) {
+    if (/^(?:无|暂无|待补|待补充|未填写|未记录|DATA_GAP|unknown|—|-)$/i.test(text(value))) return '';
+    return text(value)
+      .replace(/[（(]\s*\d{3}(?:[–-]\d{3})?\.(?:jpg|jpeg|png)\s*[「“]([^」”]+)[」”]\s*(?:原文)?\s*[）)]/gi, '（$1）')
+      .replace(/[（(]\s*(?:图\s*)?\d{3}(?:[–-]\d{3})?\.(?:jpg|jpeg|png)\s*(?:原文|页面原文)?\s*[）)]/gi, '')
+      .replace(/(?:图\s*)?\d{3}(?:[–-]\d{3})?\.(?:jpg|jpeg|png)/gi, '页面')
+      .replace(/图\s*\d{3}/g, '页面')
+      .replace(/\bDATA_GAP\b/g, '未提供')
+      .replace(/(?:本\s*)?SKU/g, '本款')
+      .replace(/(?:[;；,，]\s*)?(?:不补工艺话术|不自行归类)[。.]?/g, '')
+      .replace(/页面页面/g, '页面');
+  }
   // Display-only: never used for identity matching or source write-back.
   const displayName = value => text(value).replace(/\s*[|｜]\s*/g, ' · ').replace(/\s+/g, ' ');
   function productName(value, brand) {
@@ -1561,12 +1647,14 @@
       }
     }
     normalized=normalized.replace(/[;；]\s*英文包装[:：].*$/,'')
-      .replace(/\s*[·（(]\s*\d+(?:\.\d+)?\s*(?:kg|g|公斤|千克)\s*[）)]?$/i,'').trim();
+      .replace(/\s*[·（(]\s*\d+(?:\.\d+)?\s*(?:kg|g|公斤|千克)\s*[）)]?$/i,'')
+      // 剥品牌前缀时若别名后紧跟 ®/™，会留下一个光秃秃的商标符号（高爷家 → ®全价烘焙猫粮），这里清掉。
+      .replace(/^[®™\s]+/u,'').trim();
     return normalized || displayName(value);
   }
   function brief(value) {
-    if (/(?:待核|待复核|冲突|未明确)/.test(text(value))) return text(value);
-    return text(value).replace(/[（(][^()（）]*(?:页面|用户|待核|待补|未独立|未明确)[^()（）]*[）)]/g,'')
+    if (/(?:待核|待复核|冲突|未明确)/.test(text(value))) return consumerText(value);
+    return consumerText(value).replace(/[（(][^()（）]*(?:页面|用户|待核|待补|未独立|未明确)[^()（）]*[）)]/g,'')
       .split(/[;；]/).filter(s=>!/(?:待补|待核|用户价格快照)/.test(s)).join('；').trim();
   }
   function seriesName(p) {
@@ -1576,6 +1664,11 @@
       if (/添加鲣鱼片/.test(p.product||'')) return '添加鲣鱼片';
     }
     return text(p.series);
+  }
+  // 系列显示名（仅展示）：去掉 ®/™ 与多余空白，供列表标题前置使用。
+  // 不改 series 字段本身——系列属于身份四元组，改动会换 skuId 并让进口确认脱钩。
+  function seriesLabel(value) {
+    return text(value).replace(/[®™]/g, '').replace(/\s+/g, ' ').trim();
   }
   function ratio(raw) {
     const original = text(raw), normalized = original.normalize('NFKC');
@@ -1604,7 +1697,903 @@
       ingredient, protein, issues,
       boundary:'仅整理展示与文本线索，未新增事实核验。鲜肉添加量≠动物性原料占比≠总蛋白中动物来源比例；分母、投料/成品/干物质及SKU/系列适用范围未确定，不用于评分。'};
   }
-  return {displayName, productName, brief, seriesName, ratio, packaging, inspect};
+  return {displayName, productName, brief, consumerText, seriesName, seriesLabel, ratio, packaging, inspect};
+});
+
+;
+(function(root,factory){
+  if(typeof module==='object'&&module.exports)module.exports=factory(require('../cleaning.js'));
+  else root.PFDSGroupPreview=factory(root.PFDSCleaning);
+})(typeof globalThis!=='undefined'?globalThis:this,function(cleaning){
+  'use strict';
+  // Browsing projection only, not a change to identities, Excel or official series facts.
+  const tidy=v=>String(v||'').replace(/(?:TM|®|™)/g,'').replace(/\s*[|｜]\s*/g,' · ').trim();
+  const core=p=>p.coreRoleStatus==='confirmed';
+  function series(p){
+    if(p.presentation?.series)return p.presentation.series;
+    const raw=cleaning.seriesName(p),b=p.brand||'';
+    if(b.includes('醇粹')&&raw==='黑标'&&['烘焙','膨化'].includes(p.process))return '黑标 · '+p.process;
+    if(b.includes('佰萃')&&/^添加(?:磷虾冻干|海米|奶酪冻干|蛋黄|鳀鱼干|鲣鱼片)$/.test(raw))return '三文鱼配方组';
+    if(b.includes('蓝氏')){
+      if(raw.startsWith('超能奶盾'))return '超能奶盾系列';
+      if(raw.startsWith('高肉慢烘'))return '高肉慢烘系列';
+      if(/^(猎鸟乳鸽|荒野猎兔|猎原乌鸡|猎宴火鸡)/.test(raw))return '猎食配方组';
+    }
+    if(b.includes('弗列加特')&&raw==='0压乳全价鲜肉烘焙猫粮')return '0压乳系列';
+    if(b.includes('好主人')&&/^金装·无谷/.test(raw))return '金装无谷系列';
+    if(b.includes('顽皮')&&/^(?:小)?金盾\s*(?:100%|全价)/.test(raw))return '小金盾系列';
+    if(b.includes('鲜朗')&&['烘焙全期全价猫粮','烘焙全价老年猫粮','烘焙全价幼猫粮'].includes(raw))return '烘焙系列';
+    if(b==='聪颖'&&raw.startsWith('聪颖|鲜肉全价'))return '鲜肉猫粮组';
+    if(b.includes('自然光环')&&raw.startsWith('Classic经典系列'))return 'Classic经典系列';
+    if(b.includes('渴望')&&raw.startsWith('原始猎食猫粮|'))return '原始猎食猫粮';
+    if(b.includes('法米娜'))return tidy(raw.replace(/\((?:NEUTERED|HAIRBALL)\)$/,''));
+    if(b.includes('百利')&&raw.startsWith('金质|'))return '金质高蛋白系列';
+    if(b.includes('爱肯拿')&&raw==='全阶段系列')return '猫粮配方组';
+    if(b.includes('皇家')&&raw.startsWith('FELINE HEALTH NUTRITION|'))return 'FELINE HEALTH NUTRITION';
+    return tidy(raw)||'未明确系列';
+  }
+  function stage(p){
+    if(p.presentation?.stage)return p.presentation.stage;
+    const raw=String(p.stageRaw||'');
+    const value=raw&&raw.length<=42&&!/原图|产品页|背标|保留原文/.test(raw)?raw:(p.stage||'阶段未记录');
+    return value.replace(/^成年期/,'成猫').replace(/^老年期/,'老年猫').replace(/\(/g,'（').replace(/\)/g,'）');
+  }
+  function label(p){
+    if(p.presentation?.label)return p.presentation.label;
+    const b=p.brand||'',s=series(p),flavor=tidy(cleaning.brief(p.flavor));
+    let name=tidy(cleaning.productName(p.product,p.brand));
+    if(b.includes('佰萃')&&s==='三文鱼配方组')return flavor||name;
+    if(b.includes('蓝氏')){
+      if(s==='超能奶盾系列')return /奶糕/.test(name)?'乳鸽奶糕':'鲜肉低温烘焙 · 乳鸽';
+      if(s==='高肉慢烘系列')return flavor||name;
+      if(s==='猎食配方组')return (name.match(/猎鸟乳鸽|荒野猎兔|猎原乌鸡|猎宴火鸡/)||[name])[0]+(/多重倍护/.test(name)?' · 多重倍护':'');
+    }
+    if(b.includes('诚实一口')&&s==='P40系列')return (/PLUS/.test(name)?'PLUS 冻干双拼':'普通款')+' · '+flavor;
+    if(b.includes('弗列加特')&&s==='0压乳系列')return flavor||name;
+    if(b.includes('ZIWI'))return flavor||name;
+    if(b.includes('网易严选')&&['全价猫粮4.0','鲜蒸猫粮'].includes(s))return flavor||name;
+    if(b.includes('鲜朗')&&s==='烘焙系列')return flavor||name;
+    if(b.includes('好主人')&&s==='金装无谷系列')return flavor||name;
+    if(b.includes('渴望'))return flavor||name;
+    if(b.includes('爱肯拿'))return flavor||name;
+    if(b.includes('法米娜'))return name.split(' · ').at(-1);
+    if(b.includes('福摩'))return name.replace(/^(?:无谷|经典系列|经典|金装系列)/,'')
+      .replace(/成猫粮/g,'成猫').replace(/幼猫粮/g,'幼猫').replace(/(?:全价猫粮|全猫粮|猫粮)/g,'');
+    if(b.includes('好主人')&&s==='铂金系列・酶解')return '酶解 · '+flavor;
+    if(b.includes('小毛豆')||b==='布兰德'||b==='金故'||b==='宽福'&&s==='平价全价成猫粮')return flavor||name;
+    if(b.includes('领先')&&['烘焙猫粮','海陆双拼猫粮2.0'].includes(s))return flavor.replace(/^羊奶鸡全价口味$/,'羊奶鸡')||name;
+    if(b.includes('SC 星益生趣')&&/^RC /.test(name))return name.replace(/^RC /,'').replace(/全价猫粮(?:\(幼猫专用\))?/,'');
+    if(b.includes('麦富迪')&&s.startsWith('BARF'))return '天然粮2.0 · '+flavor;
+    if(b.includes('百利')&&s==='经典无谷系列')return flavor||name;
+    if(b.includes('卫仕')&&s==='五拼冻干')return (name.includes('海陆盛宴')?'海陆盛宴':'全鸡盛宴')+' · '+(name.includes('PLUS')?'PLUS款':'经典款');
+    if(b.includes('顽皮')&&s==='小金盾系列')return (p.process==='烘焙'?'烘焙款':'酥化款')+' · '+(flavor||name);
+    const rawSeries=tidy(cleaning.seriesName(p));
+    if(name.startsWith(rawSeries+' · '))name=name.slice(rawSeries.length+3).trim();
+    else if(name.startsWith(s+' · '))name=name.slice(s.length+3).trim();
+    name=name.replace(/^猫粮 · /,'');
+    const brandParts=[tidy(b),tidy(b).split(' ')[0]].filter(x=>x.length>1);
+    for(const brand of brandParts)if(name.startsWith(brand+' · '))name=name.slice(brand.length+3).trim();
+    if(name.startsWith(rawSeries+' · '))name=name.slice(rawSeries.length+3).trim();
+    if(name===rawSeries&&flavor&&flavor!==name)name=flavor;
+    const flavorKey=v=>v.replace(/鲜(?=鸡肉|鱼肉)/g,'').replace(/[&＋+、\s]/g,'');
+    if(flavor&&!name.includes(flavor)&&!flavor.includes(name)&&!flavorKey(name).includes(flavorKey(flavor)))name+=' · '+flavor;
+    return name||tidy(p.product)||flavor||'未命名产品';
+  }
+  function create(products){
+    const membership=new Map(),groups=new Map(),labels=new Map();
+    for(const p of products){
+      const title=series(p);
+      const id=JSON.stringify([p.brandId||p.brand,title,title==='未明确系列'?p.skuId:'']);
+      if(!groups.has(id))groups.set(id,{id,title,total:0,rows:[]});
+      const g=groups.get(id);g.total++;g.rows.push(p);membership.set(p.skuId,g);
+      labels.set(p.skuId,label(p));
+    }
+    // Avoid disguising distinct models as identical flavors.
+    for(const g of groups.values()){
+      const signatures=new Map();
+      for(const p of g.rows){
+        const k=JSON.stringify([labels.get(p.skuId),stage(p),p.process]);
+        if(!signatures.has(k))signatures.set(k,[]);
+        signatures.get(k).push(p);
+      }
+      for(const same of signatures.values())if(same.length>1)for(const p of same)
+        labels.set(p.skuId,tidy(cleaning.productName(p.product,p.brand))+(p.flavor&&!p.product.includes(p.flavor)?' · '+tidy(p.flavor):''));
+      // Identical flavor names across life stages remain identifiable at a glance.
+      // Use the supplied stage, never infer it from nutrition or group membership.
+      const names=new Map();
+      for(const p of g.rows){
+        const name=labels.get(p.skuId);
+        if(!names.has(name))names.set(name,[]);
+        names.get(name).push(p);
+      }
+      for(const same of names.values())if(new Set(same.map(stage)).size>1){
+        const shortStage=p=>stage(p).split(/[（;；]/)[0];
+        const shortEnough=new Set(same.map(shortStage)).size===new Set(same.map(stage)).size;
+        for(const p of same){
+          const tag=shortEnough?shortStage(p):stage(p);
+          labels.set(p.skuId,labels.get(p.skuId)+' · '+tag+(/^(幼猫|成猫|老年猫)$/.test(tag)?'款':''));
+        }
+      }
+    }
+    const info=p=>membership.get(p.skuId)||null;
+    const visibleInfo=p=>info(p)?.total>1?info(p):null;
+    const displayLabel=p=>labels.get(p.skuId)||label(p);
+    function title(p,grouped=false){
+      const name=displayLabel(p),s=series(p);
+      if(grouped&&visibleInfo(p)||s==='未明确系列')return name;
+      const key=v=>v.replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
+      // Only whole-string containment: no fragment cutting or losing model suffixes.
+      if(key(name).includes(key(s)))return name;
+      if(key(s).includes(key(name)))return s;
+      return s+' · '+name;
+    }
+    const meta=p=>[stage(p),p.process].filter(Boolean).join(' · ');
+    // Sort only by the canonical life-stage field; retain detailed age ranges in the row label.
+    // Unknown or pending stages stay at the end instead of being guessed from product names.
+    function stageOrder(p){
+      const value=String(p.stage||'').trim();
+      if(value.startsWith('幼猫')||value.startsWith('幼年'))return 0;
+      if(value.startsWith('成猫')||value.startsWith('成年'))return 1;
+      if(value.startsWith('老年'))return 2;
+      if(value.startsWith('全阶段')||value.startsWith('全龄'))return 3;
+      return 4;
+    }
+    function order(rows,sortKey,secondary,sorting){
+      if(sortKey!=='source')return sorting.sortRows(rows,sortKey,secondary);
+      const buckets=new Map();
+      for(const p of rows){
+        const key=info(p)?.id||p.skuId;
+        if(!buckets.has(key))buckets.set(key,[]);
+        buckets.get(key).push(p);
+      }
+      return [...buckets.values()].sort((a,b)=>Number(b.some(core))-Number(a.some(core)))
+        .flatMap(g=>[...g].sort((a,b)=>Number(core(b))-Number(core(a))||
+          stageOrder(a)-stageOrder(b)));
+    }
+    return {info,visibleInfo,order,groups,core,stage,label:displayLabel,title,meta};
+  }
+  return {create,series,label,stage,core};
+});
+
+;
+(function(root,factory){if(typeof module==='object'&&module.exports)module.exports=factory();else root.PFDSProductCopy=factory();})(typeof globalThis!=='undefined'?globalThis:this,function(){
+'use strict';
+// Reviewed summaries are keyed by original-content fingerprints, not product ID.
+// A changed fact text does not silently inherit a stale summary. No fact store is edited.
+const tables={
+  "process_claim_raw": {
+    "120:2108eb90:4b145adc": "膨化颗粒基底，表面添加生骨肉涂层／冻干粉；HPP为高压杀菌处理。",
+    "96:2c327e77:c472e9bb": "膨化主粮搭配冻干块；HPP为高压杀菌处理。",
+    "56:6b3e9efc:1f17a750": "冻干三拼结构；品牌介绍以酶解将大分子蛋白分解为小分子。",
+    "40:c1494847:e6d178f3": "Z-MicroSteam微蒸风干：先微蒸，再以风干去除多余水分。",
+    "47:642735aa:dfc19356": "Z-MicroSteam微蒸风干：先微蒸，再温和风干。",
+    "21:6df069f9:edbc32b5": "Z-TWINTECH双重风干，低温慢风干。",
+    "14:4060a6b2:cd5cb3ce": "品牌介绍采用“营养定点释放技术”。",
+    "57:a6e7b4b0:32c48cac": "原肉直灌、−18°C低温锁鲜；傲悦形颗粒，面向成猫。",
+    "57:b3738264:bc16e6f8": "原肉直灌、−18°C低温锁鲜；橄榄形颗粒，面向成猫。",
+    "56:5e6f3456:5e1bb5fa": "原肉直灌、−18°C低温锁鲜；饼形颗粒，面向幼猫。",
+    "37:2a269e7f:674294f3": "原肉直灌、−18°C低温锁鲜。",
+    "50:2d93015e:849a299a": "原肉直灌、−18°C低温锁鲜；三角形颗粒。",
+    "54:89d36495:1ffdc5a9": "原肉直灌、−18°C低温锁鲜；方形／饼形颗粒。",
+    "66:473bff34:e86c59a0": "OPTIDIGEST配方；原肉直灌、−18°C低温锁鲜；方形颗粒。",
+    "51:8ca46964:d279f3c8": "夹心结构：干粮搭配4%冻干鸡肉松。",
+    "45:8d15e92e:f3278ffa": "干粮搭配2%冻干生骨肉。",
+    "131:34b17375:e0ec4d51": "鲜鸡肉直采，0–4°C冷链运输，采用加厚铝塑锁鲜包装；主成型工艺未标明。",
+    "26:8c2c49e1:7de5adbd": "品牌介绍采用−35°C冻干锁鲜工艺；主粮基底的成型方式未标明。",
+    "51:9365bd59:ef257f55": "品牌介绍采用−35°C冻干锁鲜工艺；主粮基底的成型方式未标明。",
+    "71:a2a3b1ca:118e1556": "冻干注心：以高速控压内嵌工艺，将主食冻干嵌入鲜肉主粮颗粒。",
+    "31:38fdc9e4:19232480": "冻干注心：以高速控压内嵌工艺，将主食冻干嵌入鲜肉主粮颗粒。",
+    "41:8208d6b6:e8e8773a": "冻干注心，品牌介绍添加猫源菌；未给出膨化成型参数。",
+    "192:d30fff6:b80097a2": "三段式慢焙：65°C塑形→85°C熟化→70°C杀菌；品牌称不喷涂油脂、颗粒表面干爽，并采用冻干挂粉内嵌结构。各段时长未标明。",
+    "27:49570c0b:43fe467": "低温烘焙；鲜鸡肉采用乳化处理，鲜带骨鸡肉采用酶解处理。",
+    "42:45a31f84:5e8c4eb8": "膨化粮。",
+    "35:e9221c5a:a5a8c34e": "膨化粮。",
+    "35:3c9c77ff:f55f34d3": "膨化粮。",
+    "29:449bccd9:3c45175": "鲜肉低温乳化、双螺旋膨化；添加1%冻干鸡肉末包裹。",
+    "78:195e3654:27a1c9f0": "三段式变温烘焙：低温预热→高温灭菌→恒温烘焙；品牌称不喷油。颗粒约7.1×6.7mm、厚约2.8mm，表面有凹陷纹理。",
+    "60:1f9a0f2:169d1d16": "低温冷压结合烘焙，标示加工温度不超过90°C；品牌称减少油脂喷涂。",
+    "24:60b561b7:3d3c4e63": "低温湿法、酶解处理；品牌称用于改善消化。",
+    "33:72f01579:b6898755": "低温湿法、酶解处理。",
+    "26:f50709fd:729d54f1": "未标明具体工艺。",
+    "43:66efdde1:59a40385": "酶解处理，将动物原料中的大分子蛋白分解为小分子；酶解鸡肝用于增加风味。",
+    "118:5dac24b7:69872ff3": "生物酶解处理；品牌介绍采用三步酶解、微米级破壁与低温乳化，并搭配螺旋藻、草本和双重益生元。",
+    "25:407c67a6:bf233712": "膨化粮搭配冻干；未给出具体成型参数。",
+    "79:399768aa:56eb7746": "膨化粮系列；部分款式额外添加冻干，具体以本款配料为准。",
+    "84:2fd09b94:65e9da58": "膨化粮；添加木瓜蛋白酶50U/g、脂肪酶50U/g。",
+    "24:778f318b:d3cd878f": "低温烘焙；品牌称使用鲜羊乳灌注、不加水。",
+    "10:aeb737a0:4e2161ac": "鲜肉酶解处理。",
+    "10:2d93bf00:630181cc": "鱼肉酶解处理。",
+    "65:16739f4a:3651f5b6": "全羊乳灌注，品牌称只用生羊乳、不加水；搭配乳铁蛋白、益生菌和草本。",
+    "45:5ae7e376:fa173d82": "使用温格尔高鲜肉膨化设备，鲜肉直接入料。",
+    "11:b07055d4:ba0c9e10": "酥化、酶解；品牌称不喷油。",
+    "22:98603dd1:586d7d15": "酥化、酶解；品牌称不喷油。",
+    "56:fd80ee20:97007214": "夹心烘焙，添加5%复配生骨肉冻干。",
+    "96:cb2e3ea:89126b6e": "65°C慢烘，FD冻干牛乳夹心；乳糖酶水解48小时，采用三相卧螺分离、低温真空鲜肉浓缩与低压低温处理。系列资料称不喷涂油脂、不加肉粉、冻肉及谷物。",
+    "175:af29c589:3af90a7d": "鲜肉烘焙；系列介绍三相卧螺分离、低温真空鲜肉浓缩，以及低温塑形→中温熟化→中高温增香灭菌的三段工艺。品牌称浓缩工艺为专利技术，未列专利号和具体温度／时长。",
+    "181:1ed0033e:4afb51b2": "鲜肉烘焙；系列介绍三相卧螺分离、低温真空鲜肉浓缩，以及低温塑形→中温熟化→中高温增香灭菌的三段工艺。品牌称浓缩工艺为专利技术，未列专利号和具体温度／时长。",
+    "50:d1a70924:65b7dd0": "12小时慢烘；三段式烘焙：75°C塑形→90°C熟化→85°C脱水增香。",
+    "55:882f0958:81b0e214": "鲜肉烘焙，包装标示90°C；品牌称低温喷涂与冷却用于保留乳铁蛋白活性。",
+    "54:3254fdc0:7ff5f4e4": "品牌介绍采用三重锁鲜技术，展示专利号ZL202111678471.4；专利适用范围待确认。",
+    "28:a9710c7f:57752fd3": "低温烘焙；品牌称不喷油。",
+    "19:9758567e:45d2ef42": "曲线低温慢烘，酥脆颗粒。",
+    "44:5c0e1139:96d67e85": "主成型工艺未标明；品牌以“全鲜肉”“奶肉双蛋白”“酥心圈”介绍产品。",
+    "19:757ec3a6:be40b66a": "全鲜肉膨化。",
+    "40:12ff7494:7a849850": "系列介绍充氮离氧包装、双螺旋杆挤出与低温真空镀膜。",
+    "38:60624923:a159adf7": "系列介绍充氮离氧包装、双螺旋杆挤出与低温真空镀膜。",
+    "46:37d9b178:b7b56494": "系列介绍充氮离氧包装、双螺旋杆挤出与低温真空镀膜。",
+    "228:4228f103:3767128f": "包装标示冷灌注（COLD INFUSION）、不加人工防腐剂及保护性气氛包装；同商品资料介绍水解鱼蛋白的预消化处理。气体配比与冷灌注参数未标明。",
+    "148:d7686ee9:f405fd45": "包装标示冷灌注（COLD INFUSION）、不加人工防腐剂；同商品资料介绍水解鱼蛋白的预消化处理。具体冷灌注参数未标明。",
+    "38:3e4918f5:4c3f4ad1": "品牌介绍分段烘焙60–90°C、鲜肉乳化与酶解，称不加肉粉和冻肉。",
+    "42:f825f5d3:adba0097": "具体加工工艺未收录。",
+    "16:4d6b6130:60e1c3c4": "酥脆颗粒。",
+    "34:4cf37716:e66b39c2": "品牌介绍鱼类原料与颗粒适口性；具体加工工艺未收录。",
+    "13:731fddf0:38d805b4": "具体加工工艺未收录。",
+    "50:d041b4d4:9a957768": "品牌介绍颗粒兼顾硬度与易碎性；具体加工工艺未标明。",
+    "56:c0b09055:de729259": "约9mm颗粒，面向成年猫；品牌称有助咀嚼及口腔清洁。",
+    "16:1f64ce28:a4f48a9c": "具体加工工艺未收录。",
+    "23:d567cb0f:43c78e73": "约5mm幼猫颗粒；品牌称不额外添加人工塑形助剂。",
+    "13:33813f13:927195f": "品牌介绍“双重酥脆”颗粒；具体加工工艺未标明。",
+    "35:e79e3a71:df9e34d5": "烘焙粮。",
+    "65:3b3d8140:55122f4": "烘焙粮，搭配10%“冻焙生骨肉”部分。",
+    "24:b7546c30:b31e7a14": "膨化粮；具体温度未标明。",
+    "24:87bead1c:5b7d6e10": "经典无谷干粮；具体温度未标明。",
+    "37:40b7214:118b7c40": "干粮搭配冻干鸡肉、鸡肝及鸡心；基底干粮成型方式未标明。",
+    "72:bdf87247:d0937b93": "品牌介绍HPP低温超高压处理，称压力相当于5倍11000米海底压力；HPP属于杀菌处理。",
+    "44:538afa:3297fbbe": "冻干喷涂；品牌介绍HPP低温超高压处理，称压力相当于5倍11000米海底压力，并展示USDA认证声称。",
+    "152:9b7efd31:1904255": "膨化熟化后冷却，再喷涂油脂；品牌称对每批颗粒脂肪含量进行在线质量控制，并以此介绍营养保留及无需辐照的特点。",
+    "48:36716eae:7a5a3092": "系列介绍55–85°C慢煮，再低温烘干成型；未给出本款独立参数。",
+    "33:ee260e12:4b65939e": "低温慢煮系列；未给出本款独立参数。",
+    "47:72867fac:20baf640": "膨化粮；具体工艺参数未收录。",
+    "69:4c38b6aa:f53c5156": "膨化粮；品牌另介绍鲜肉投料与40分钟冷链锁鲜。",
+    "70:3348771f:9d287e1b": "膨化粮；品牌另介绍进口鲜肉与0–4°C冷链锁鲜。",
+    "50:380fec24:c8e6a450": "35%鲜鸡肉经酶解处理。",
+    "47:363842db:f360a90f": "17%鲜鸡肉、18%鲜兔肉分别经酶解处理。",
+    "42:89c58a0:d8cfeab4": "35%鲜鸡肉经酶解处理。",
+    "32:9ca3069d:e0e9fab9": "膨化粮；具体工艺参数未收录。",
+    "120:80080d89:847dfddd": "97%膨化粮搭配3%鸡肉羊奶冻干粉；品牌介绍鲜肉酶解与低温鲜肉直投。24小时静置展示漏油率由3.5%降至1.6%，图示下降56%。",
+    "50:fe73520:d54b25dc": "97%膨化粮搭配3%冻干鸡肉绒；品牌介绍低温鲜肉直投。",
+    "64:70c555c0:c9492bbc": "97%膨化粮；品牌介绍低温鲜肉直投。",
+    "43:fb27b0cd:8a2c7211": "97%膨化粮；品牌介绍低温鲜肉直投。",
+    "46:b0002014:947bd440": "乳化鲜蒸；未给出本款独立温度与设备参数。",
+    "56:f3bd8585:c8b43a1": "鲜肉乳化→闪蒸3分钟→低温慢烘；品牌展示营养保留率≥98%、出油率约0%。",
+    "122:36384468:e7e1418c": "鲜肉乳化成MVP蛋白粒，调制制粒→闪蒸3分钟→慢烘形成多孔颗粒；展示工艺证书IR-RCL-2025-067。老年款独立温度／设备参数未标明。",
+    "45:71c525ef:1d32f9ab": "鲜肉酶解；0–4°C锁鲜运输，品牌介绍鲜肉短时到厂。",
+    "59:ce78303a:4e999876": "鲜肉酶解、冻干添加与“鲜碎”工艺；0–4°C锁鲜运输，品牌称30分钟到厂。",
+    "23:81a5ad8c:a407ab80": "膨化粮；具体工艺参数未收录。",
+    "52:a3aafdc1:241d4615": "约8mm直径、4mm厚的薄圆形颗粒；具体成型工艺未标明。",
+    "46:55f1d340:efba5a34": "膨化粮，颗粒约8mm；品牌说明颗粒大小／形状可能有1–3mm自然差异。",
+    "39:5df70825:1b7eeb11": "FD冻干，乳基冻干可复水；品牌介绍加水形成羊奶泡粮，主粮加工方式未单独标明。",
+    "47:b1e322b6:afecf1ca": "鲜肉低温烘焙，主粮97%搭配独立分装冻干3%；品牌介绍液体酸奶及猫源乳酸菌，可干湿两吃。",
+    "31:a082b7ea:51082aee": "90°C低温慢烘，空心夹心颗粒。",
+    "30:22c6eed5:6829dc09": "低温烘焙；系列介绍90°C慢烘及夹心颗粒。",
+    "16:69aee8f3:b3f583e7": "低温烘焙。",
+    "37:ffcc2c45:49216f71": "主粮90%搭配冻干生骨肉6%、冻干鸡肉碎4%；详细加工方式未标明。",
+    "23:927d2e18:8eb1c484": "膨化；品牌介绍“净油锁鲜”工艺。",
+    "22:8b4db043:2a7a32c7": "膨化，额外添加10%冻干；品牌介绍“净油锁鲜”工艺。",
+    "57:624faf0:b2b29c5c": "烘焙；品牌展示真空烘焙技术专利号ZL202210651287.9，专利适用情况待确认。",
+    "21:311de6b7:15051873": "幼猫烘焙粮，奶泡、粮与冻干三合一结构。",
+    "26:12a98cae:df49502a": "蜂巢式多孔颗粒；品牌称增加胃液接触面积、帮助消化。",
+    "232:9f2b3a0e:707597d2": "鲜肉烘焙；0–4°C冷链、到厂即产。品牌介绍真空烘焙、360°热风循环、无辐照及自动化产线，展示专利号ZL202210651287.9。牡蛎低温研磨后注入粮芯；具体烘焙／注心温度与时长未标明，专利适用情况待确认。",
+    "226:26f01aaa:5572746": "鲜肉烘焙；0–4°C冷链、到厂即产。品牌介绍真空烘焙、360°热风循环、无辐照及自动化产线，展示专利号ZL202210651287.9。先烘烤外壳，再低温注入轻体成分；具体温度与时长未标明，专利适用情况待确认。",
+    "85:d72cff1f:9ddcfe9b": "离乳奶糕，主粮97%搭配成长粉3%，适用于1–4月龄幼猫；主粮成型工艺未标明。",
+    "172:edd318f1:1f538f15": "幼猫鲜肉烘焙粮，主粮95%搭配冻干5%；0–4°C冷链、到厂即产。品牌介绍真空烘焙、360°热风循环、无辐照及自动化产线，展示专利号ZL202210651287.9；具体温度与时长未标明，专利适用情况待确认。",
+    "24:f5532f3e:ae4320da": "鲜肉酶解处理。",
+    "37:634d9685:15b3bd91": "4S乳化鲜蒸：鲜肉乳化→闪蒸灭菌180秒→恒频慢烘→真空冷喷。",
+    "66:b2b1deab:674f8b07": "膨化粮搭配冻干鸡胸肉与冻干生骨肉。",
+    "79:f850ebd5:590e7429": "膨化粮搭配冻干；黑标2.0添加2%，2.0 PLUS添加10%。",
+    "53:fff47d0:ee97682c": "膨化粮搭配冻干三文鱼磷虾饼与冻干鸡肉。",
+    "54:161a74ff:efe411c3": "膨化粮搭配冻干。",
+    "54:eadd2d31:de3570c5": "膨化粮搭配冻干。",
+    "55:676a95f6:f92e5bfa": "膨化粮搭配冻干。",
+    "49:481460f1:ff719d75": "三段式烘焙：90°C灭菌→85°C锁鲜→70°C慢烘；品牌称不喷油，羊奶肉松为冻干夹心。",
+    "64:28b41d04:8695d090": "膨化粮，添加10%冻干组合。",
+    "44:5db1c875:69b46f99": "烘焙生骨肉，熟化后干燥成型；品牌介绍120秒闪烘锁香、三段温烤。",
+    "15:98f56b93:9095b36f": "具体加工工艺未收录。",
+    "26:4956ef33:18b85487": "酥化减油、低温烘焙；品牌介绍活菌包埋专利技术。",
+    "54:9922fec4:fd60ed18": "鲜肉酶解，90%营养干粮搭配10%畅护粒；最终混合整粮的独立保证值待补。",
+    "19:54e1f296:b0c95f3a": "乳化破壁、二次喷涂。",
+    "205:ad02659:e03bea65": "鲜肉低温轻烘，品牌标示全程平均温度88°C、6TCS六段控温杀菌，并称不喷涂油脂。平均88°C不代表每段均为88°C。",
+    "179:79ebf56e:2e1d3442": "三段式烘焙：85°C锁鲜→90°C熟化灭菌→80°C增香；品牌称与膨化相比温度较低、无需额外辐照。",
+    "204:9c78b9e:a746861a": "7+大龄款三段式烘焙：85°C锁鲜→90°C熟化灭菌→80°C增香；品牌称无需额外辐照。",
+    "31:334b0846:14160a7a": "85°C低温烘焙，三段变温：锁鲜→灭菌熟成→脱水增香。",
+    "40:391febd8:3d8a2acc": "品牌介绍自研专利烘焙、变温慢烘与立体变温智能隧道炉。",
+    "52:daf515f:359a6f2b": "品牌介绍自研专利烘焙、变温慢烘与立体变温智能隧道炉，有效烘焙长度约80m。",
+    "24:3cf5717e:36333b02": "膨化粮；具体工艺参数未收录。",
+    "36:4658ae3a:f5573706": "膨化粮；具体工艺参数未收录。",
+    "30:edde5d32:c6a23706": "70–90°C低温慢烘；品牌称不喷油。",
+    "99:1b401239:5d4504f5": "温和循环鲜蒸，之后低温慢烘脱水。",
+    "44:c5c190e6:ba2ecb22": "主粮搭配独立包装主食冻干；具体成型参数未标明。",
+    "26:919903d8:49f93a84": "90°C低温烘焙成型；品牌称不加肉粉、无需后喷涂。",
+    "59:297688a1:7ea07c25": "鲜肉直接入料、低温烘焙；品牌称不加肉粉，海产原料急冻后从码头经冷库运输至丹东工厂。",
+    "45:8a6d0578:4dca550c": "低温烘焙；原料急冻锁鲜，从养殖场经屠宰场运输至自有工厂。",
+    "30:5e8c2955:80047f59": "产品标题标示烘焙；详细参数未收录。",
+    "27:4ed7601c:9635efe0": "90°C低温烘焙成型；品牌称不添加肉粉。",
+    "90:ebadc8c9:bc7df3dd": "气爆处理：高温蒸汽→气爆营养释放。品牌展示专利申请号202310234787.7，称食材粒径降低44.21%、表面积增加120%+；属于工艺展示。",
+    "20:94eb22eb:2ca476a7": "品牌介绍真空喷涂；主成型工艺未标明。",
+    "43:472fe23f:9e33496b": "超微乳化，使用Wenger TX-85高鲜肉直灌设备；品牌称“不进油炸肉粉”。",
+    "119:7fcabca2:e4f9d6c6": "三段式轻度烘焙：65°C塑型→85°C熟化→100°C灭菌增香，时长未标明；两口味共用工艺介绍，展示气爆技术专利申请号202310234787.7。",
+    "331:3f2b515c:b70ae668": "膨化粮；鲜肉48小时内送达，0–4°C冷链运输、排酸，采用微米乳化及油脂低温冷压处理；品牌称不喷涂油脂、减少外溢，并采用四道制粮工序，未逐项列明。"
+  },
+  "pepsin_digestibility_raw": {
+    "270:a2e3578e:41c4437a": "资料同时标示>90%、90%和70%，数值存在差异；具体样品与检测方法未标明。",
+    "64:95c1cadc:c636d7c0": "93%（资料以金标磷虾口味为基准，未提供本款独立完整报告）",
+    "122:e82050f5:17352321": "97.1%（2025-08-08批次华测检测展示；同报告淀粉糊化度91.7%）",
+    "128:170a1db6:61d04d2a": ">95%（铂金系列共用宣传，依据华测检测；未逐口味提供完整报告）",
+    "87:8095f2e1:9d653475": "≥95%（黑金2.0系列共用宣传，未逐口味提供完整报告）",
+    "140:a5176cf7:34f9e08b": "92.3%（华测检测片段，方法GB/T 17811-2025；完整报告与样品对应待确认）",
+    "130:a658c82:fa022c3e": "95.0%（幼猫款第三方检测展示，方法GB/T 17811-2008；完整报告未收录）",
+    "114:6be1a601:6c9dd795": "96.9%（检测展示，方法GB/T 17811-2008；完整报告与样品对应待确认）",
+    "108:d6f16419:2d00f9fd": "89.4%（本款资料标示“胃蛋白消化率”，完整方法未提供；不等同活体消化率）",
+    "65:59342dca:22f2568e": "93.6%（检测展示，完整报告与样品对应待确认）",
+    "88:6906599c:d8fdfd18": "97.2%（两口味共用华测检测引用，具体口味／批次未标明）"
+  },
+  "feeding_study_raw": {
+    "118:4c3000c0:f63a18e4": "2023年SC用户调研展示适口性提高约60%、软便率下降50%；为同商品共用调研，非逐口味对照试验。",
+    "116:93fc498f:bdb68143": "品牌引用华测45天喂养评价，展示平均体重增加1150g、体重提高39.4‰、FBMI提高37‰、断裂伸长率提高26.22%、弹性伸长率提高14.71%；完整报告未收录，数值与单位沿资料标示。",
+    "1:659aa23f:e01a1333": "",
+    "51:7829e04c:70bb63e8": "品牌引用内部试验，标示蛋白消化率85%；未提供本款完整喂养报告。",
+    "61:5d8f5380:7f42092c": "品牌引用研究，展示14天后粪便排毛量为对照组2倍、便臭物质减少30%；内部试验标示蛋白消化率85%。完整报告未收录。",
+    "78:cd773f0c:f8ea8cb8": "品牌引用牛初乳研究，展示抗体水平2倍、肠道菌群稳定性+40%、粪便IgA+48%；内部试验另标整体消化率84%。未提供本款完整报告。",
+    "49:aba61d3a:3f4ce93e": "品牌引用益生元／免疫研究及整体消化率84%；本款完整报告未收录。",
+    "45:23994a79:f0e8c3f5": "内部试验标示整体消化率85%，并引用益生元／益生菌研究；本款完整报告未收录。",
+    "46:23901c32:45856f56": "资料标示整体消化率84%，并引用泌尿生理文献；公开文献不代表本款完成同类试验。",
+    "71:998ff774:72e40f8": "LONGEVIS研究引用称与对照相比健康生活时间约延长1年；另标整体消化率84%。适用条件以原研究为准，本款完整报告未收录。",
+    "55:1633814b:af69643f": "内部试验标示整体消化率85%，并引用敏感、益生菌及益生元研究；本款完整报告未收录。",
+    "318:98c9358a:340f53e": "品牌展示21天饲喂研究，含20只健康猫前后对比及24只猫与市售粮对比。另列两组消化率：蛋白96.92%、脂肪97.99%（6只健康猫食用5天，全收粪法）；蛋白95.91%、脂肪95.30%（方法、口味与批次未标明）。两组不合并，完整报告未收录。",
+    "150:12455e64:8a79e1c8": "LA20系列展示5个品种猫连续喂养21天，标示有益菌丰度+17.93%、有害菌丰度−64.44%、大肠杆菌数量−99.26%；样本量、具体款式及完整报告未收录。",
+    "133:df13b567:b8122293": "幼猫款展示7日饲喂，宣称“秒换粮”“3天建立黄金便便”，图示第1天90%、第2天95%、第3天起100%；另列营养素表观消化率。样本量、对照设计及完整报告未收录，不能据此建议直接换粮。",
+    "121:1d80051e:c2319c02": "烘焙成猫款展示营养素表观消化率：6只健康猫食用5天后，收集5天粪便检测。完整报告未收录，各营养素指标不等于整粮总消化率。",
+    "244:887de133:629a5557": "品牌引用中国农科院兰州畜牧与兽药研究所兽药评价中心2025-10-10猫粮评价：60只猫，粪便日均评分2–2.5，称>90%位于其“黄金便”评分区间；另引用蛋白水解物、乳铁蛋白及烘焙粮体外消化率文献。完整报告与方法未收录。",
+    "221:ae4b5329:e8f8dfad": "品牌引用与山东省农科院合作的紫金烘焙粮45天研究，展示被毛光泽+23.46%、柔顺度+23.97%、弹性回复率+15.22%、伸长率+15.59%；毛鳞片厚度+63.4%、长度+15.3%、直径+12.82%，并展示采食量对照。完整报告未收录。",
+    "111:5b00344a:523bfc6": "品牌称与山东省农科院畜牧兽医研究所联合实测30天：粪便氨态氮77→46mg/g（标示−40%），便便平均评分3.88/5（所示正常区间3.5–4）。样本量、完整方法及报告未收录。",
+    "250:9378ca1e:9c4d16e2": "黑金系列引用山东省农科院21天毛发研究，称掉毛量／掉毛率降低、毛发细度降低、柔顺度及亮度L*／黄度b*提升；毛发光泽及皮肤油分仅标为提升趋势。具体受试款式、样本量与完整报告未收录，不延伸至体态管理或老年款。",
+    "98:b811d4c6:1375db02": "品牌引用山东省农科院研究，介绍安全性、适口性和美毛测试；研究设计及完整报告未收录。",
+    "394:95db86a:9d4605e": "山海系列展示山东省农科院28天试喂，称掉毛减少、毛发光泽／柔顺度及皮肤弹性提升；另列采食选择率100%，免疫试验脚注又写35天。两种周期分别保留，样本量、健康状态与完整报告待确认；胃蛋白酶92.3%另属体外检测。",
+    "27:36d0588b:fc7d6237": "未收录喂养研究；现有资料主要为CTI检测展示。",
+    "46:d3d6549f:9d1346e3": "品牌引用华中农业大学宠物健康研究院37天真实喂养测试；设计与完整报告未收录。",
+    "126:2408d2f2:8a6c9dfe": "品牌引用自有研发中心与浙江省农科院研究：展示257只猫、21天数据，胃蛋白酶消化率≥94.8%、爱吃喜好度95.3%、肠胃适应率98.4%；另有45天掉毛量减少62%的研究，口味归属未标明。完整报告未收录，胃蛋白酶指标仍属体外检测。",
+    "114:d5b32deb:e436377": "品牌引用自有研发中心与浙江省农科院研究：展示361只猫、21天数据，胃蛋白酶消化率≥94%、爱吃喜好度95.8%、肠胃适应率98.3%；另有45天掉毛量减少62%的研究。完整报告未收录，胃蛋白酶指标仍属体外检测。",
+    "103:1ddfc4e1:5a62bdd": "磷虾油系列介绍16只猫、60天试吃，宣称“高能亮毛”；具体阶段／口味、对照及评价方法未标明。",
+    "102:c8e48ee0:540ff944": "益生菌系列介绍16只猫、7天试吃，宣称缓解口臭；具体阶段／口味、对照及评价方法未标明。",
+    "67:feee618d:8a8a0d21": "品牌引用SGS检测及GB/T32141-2015，对比同配方是否使用三重锁鲜技术；属于检测展示，完整报告未收录。",
+    "396:956e45cb:4829eaa7": "品牌引用华测42天喂养测试：采食率94%、掉毛量−47.6%、毛发感官评分+46.5%、T-AOC+42.9%、SOD+15.1%、MDA−44.4%；毛发生长348.81μm/天，对照列理论值300μm/天。另有第三方新鲜度、脂肪酸及污染物检测展示，与喂养测试分开看；完整设计和报告未收录。",
+    "88:2df404ff:797a50f3": "品牌引用山东省农科院对N&D藜麦系列鸭肉配方的泌尿功能与健康研究；完整报告和受试批次对应待确认。",
+    "99:3258d2f3:c8d61657": "30天适口性测试宣称98%猫爱吃；正文写101只猫，脚注写101只犬猫，物种口径存在差异，完整方案未提供。",
+    "61:8f9cf43a:ff2dff86": "品牌展示4周毛发研究：掉毛−82%、光泽+88%、柔顺度+100%；对象、对照及完整方法未提供。",
+    "81:78bfe6c8:aed6a634": "品牌展示20只绝育成年猫、16周研究，按120%维持能量喂养；脂肪沉积对照666.3g、试验62.3g（标示−90.6%）。完整报告未收录，不直接换算日常减重效果。",
+    "51:4ae3d01c:cdd5dd0": "品牌展示56天掉毛减少30%；对象、方法、对照及完整报告未收录。",
+    "49:ede256d4:60e77558": "鲜蒸系列介绍与中国农业大学合作的真实喂养研究；报告编号20250529-1为系列共用引用，未逐款提供独立报告。",
+    "16:92fcfff4:68971b28": "",
+    "42:3e10e932:2482ec56": "品牌展示21天免疫／长肉研究及IgA、体重对照；完整研究设计未提供。",
+    "50:a87f100:3d9082e4": "品牌展示149只猫喂养资料，宣称21天改善肠道、7天改善口气；完整报告与方法未收录。",
+    "19:9a63e3c2:9d1b9076": "",
+    "24:d6c0db19:e90d32fd": "",
+    "15:5c7e9563:5a03fb87": "未收录喂养研究；消化率检测另列。",
+    "15:3183d08f:d874adb3": "未收录喂养研究；消化率引用另列。",
+    "17:7735ac06:3502d9f2": "未收录喂养研究；消化率展示另列。",
+    "48:b4a12662:a6eadef6": "品牌展示14天长肉、7天饲喂和4天双碗适口性测试；完整报告与研究设计未提供。",
+    "72:3d24e00:af9549f4": "品牌展示14天长肉、适口性及7天饲喂测试，另列胃蛋白酶消化率95.1%；完整报告与设计未提供，体外消化率与喂养试验分开看。",
+    "59:cb47d46f:7ba4a00b": "品牌展示14天长肉、适口性及7天饲喂测试；完整报告与设计未提供。",
+    "66:16514a37:f544f66b": "品牌展示21天／50天被毛评分变化，并介绍EPAX鱼油；完整试验设计未提供。",
+    "322:5011387b:c3b03d47": "O90引用山东省农科院28天喂养研究：IgM试验组1.18g/L、对照0.85g/L（标示+38%）；收缩压120.81对141.56mmHg，并展示放线菌、产乙酸菌丰度上升。品牌将血压差解释为“心脏负担−17%”，不能据此直接认定心脏功效；样本量与完整报告未收录。",
+    "334:3e87d083:89e014cf": "OXFIT引用南京农业大学56天研究：12只长期超重猫分为试验及对照组，分别喂OXFIT与普通轻体粮。试验组体重5369→4740g（−629g），对照5696→5673g（−23g）；另标胃饥饿素−8.47%，计算基线未标明。完整报告、分组只数及统计结果未提供。",
+    "11:425e686a:fd210806": "",
+    "302:1fd12537:4bb9e1db": "OK01展示14只幼猫35天喂养：体重+52.9%，球蛋白29.2→33.9（标示+16.0%）、白细胞9.86→5.84（标示−40.8%，两项未列单位）。幼猫自然生长或白细胞下降不能单独证明产品优势或免疫提升；完整对照和报告未收录。胃蛋白消化率89.4%另属体外指标。",
+    "48:84360a24:c34dc988": "系列介绍模拟家庭环境的真实动物换粮应激测试；未提供具体方案或结果。",
+    "96:dc43a754:5903c430": "品牌研发中心展示768只猫数据：适口性92.5%、便便成型率96.6%，并介绍模拟家庭环境的换粮应激测试；完整方案、对照与报告未收录。",
+    "96:7ed0a66c:a84079a0": "品牌展示42天喂养测试：IgG试验组1434.16mg/mL、对照719.16mg/mL，标示+97%；单位沿资料记录，完整方案与报告未收录。",
+    "57:27f330f9:89c65165": "品牌展示14天喂养测试，列便便含水量、便臭及丁酸变化；完整设计与报告未收录。",
+    "18:9cc2e3b6:19d2ada2": "",
+    "384:95e3ea86:8be1c7da": "固毛护肠款引用中宠研究院RN260508F01饲喂测试：28天血液谷氨酰胺+285.7%、便臭评分−9.37%；另标14天粪便含毛比例+78.56%、28天毛发强韧度+62.57%、皮肤弹性+19%。另引原料配方报告及F2025011702R试验，非同一份报告；完整设计未提供，结果不延伸至7+款。",
+    "353:46628fd9:2036cc2d": "7+大龄款引用RN250728F01的30天测试：IgA+37.6%、IgG+20.9%、IgM+24.7%，SOD+37.6%、GSH-Px+20%、T-AOC+12.8%，IL-6−23.3%、TNF-α−12.2%。样本量、对照与完整报告未收录；指标变化不等于临床抗衰或治疗炎症。",
+    "58:eecea58c:f34a68b8": "品牌展示48天测试：皮肤弹性+7.81%、皮肤含水量+9.63%、毛发弹性回复率+5.03%；试验设计未明确。",
+    "32:ff5cac72:de7836d6": "",
+    "45:490f1902:a292490e": "品牌展示合作研究的35天测试；完整方案及报告未收录。",
+    "41:6b044186:e59caab2": "品牌展示35天喂养测试；完整方案及报告未收录。",
+    "14:ee15ea9e:6622da32": "",
+    "50:5972eb5d:68d909b9": "品牌展示20只猫喂养测试，称软便率减少77%；另介绍长期喂养研究，完整方案与报告未收录。",
+    "49:a7e7e6e2:cbdb0c5e": "品牌引用山东省农科院活体消化试验，标示第4–7天全肠道粗蛋白质消化率均值90.56%；属于短期消化测试。",
+    "28:3ef905de:1c93efba": "未收录本款喂养研究；兔肉／鸡肉文献对比属于原料资料。",
+    "168:dad1179d:b5491319": "系列展示7只软便猫与6只健康猫、60天测试，含sIgA及粪便成型率对比。另标粗蛋白质表观消化率90.01%、干物质表观消化率80.81%、胃蛋白酶消化率94.5%（GB/T17811-2008）；三种指标分别记录，未提供独立口味完整报告。",
+    "161:bf486059:7021ddb5": "系列展示20只猫，预饲4天、正式饲喂41天，粪便评分3.9/5。另标粗蛋白质表观消化率90.01%、干物质表观消化率80.81%、胃蛋白酶消化率94.5%（GB/T17811-2008）；三种指标分别记录，未提供独立口味完整报告。",
+    "157:a2abb70b:add50d7f": "品牌展示28天WarmData测试：皮肤含水量+4.99%、弹性23.72→24.67（+4.01%）；毛鳞片9.61→13.36μm（+39.02%）、直径66.46→51.58μm（−22.39%）、断裂指标46.4→55.08（+18.71%）、伸长率+16.61%。样本量、方法及受试口味未明确。",
+    "191:5fffb366:186357da": "系列总览标示胃蛋白酶94.8%、蛋白表观消化率89.5%、免疫指标+16.3%；羊奶肉基处理对比另列蛋白表观88.31%→89.54%、胃蛋白酶93.2%→94.5%。30天sIgA测试对象为0.7–1岁猫，奶弗100%→120%、对照100%→101.4%；“增长12倍”与脚注0.97/0.07的计算口径待确认。另标便便评分3.88，均非每款成品保证值。",
+    "360:a87ee6ca:ee5bd06": "系列引用犬猫天性营养研究中心测试：10只猫食用烘焙粮1周，蛋白表观消化率91.53%。另展示16组猫30／60天数据，sIgA第0–30天+45.4%、30–60天+18.9%、0–60天+64.3%，以及门水平菌群变化；不等同综合免疫或所有有益菌提升。具体口味、对照及完整报告未收录。",
+    "324:3719d18d:86a6fbd1": "原生鲜肉系列与江南大学合作的体外仿生蛋白消化率标示94.54%，不同于胃蛋白酶或活体消化率。另列30天体脂率−0.67%、肌肉量+1.05%、标为“骨骼强度”的指标+2.09%（图轴单位g/cm²）；下巴状态30天评估称90%有清爽表现。24小时静置漏油率约0.42%，对比普通膨化约3.12%。均为系列共用资料，具体口味、样本量、对照及完整报告未收录。"
+  },
+  "factory_import_raw": {
+    "263:ae4571b0:7a8ee044": "美国生产。登记企业CJ FOODS INC，地址121 Main Street, Bern, KS 66408，进口登记号（2022）外饲准字900号；品牌CEO访谈另称实际干粮代工方为Barrett Petfood Innovations（明尼苏达州Little Falls）。登记企业与实际代工方分别列示。",
+    "77:78db5f97:a1c5f383": "制造商：成都好主人宠物食品有限公司，属通威集团。委托方名称识别存疑，待包装确认；该资料未单独列明产地。",
+    "88:db6d57f2:5b589b6": "",
+    "52:3d9173ba:bd20d0be": "制造商：成都好主人宠物食品有限公司（通威集团）。委托方名称识别存疑，生产许可证及地址待包装确认。",
+    "118:4c4536a4:ce72fe08": "国产；生产厂家山东汉欧生物科技有限公司，许可证鲁饲证（2023）16015。品牌自有冻干工厂与本款主粮代工方分别列示。",
+    "75:4f73e43d:3f1d9b59": "国产；成品生产企业、地址与许可证待包装确认。",
+    "69:5a34b60f:89bd50f3": "资料称意大利原装进口，但参数将产地写为“其他”，两处表述存在差异；具体工厂、进口登记及境内责任人待包装确认。",
+    "108:1d7fde88:b6c77334": "国产；资料标示许可证鲁饲证（2023）09082，未列生产企业名称，待包装确认。",
+    "101:935c2253:e247cdcf": "国产；资料标示许可证鲁饲证（2023）09082，未列生产企业名称，待包装确认。",
+    "120:6ecf29d3:6f2c7f6f": "美国；Fromm Family Foods。品牌称家族经营、自有工厂、不代工，列Milwaukee与Columbus生产地点；本款批次工厂及进口登记、境内责任人待包装确认。",
+    "132:1bce7cab:5adb15d7": "美国；Fromm Family Foods。品牌称家族经营、自有工厂、不代工，列Milwaukee与Columbus生产地点；本款批次工厂及进口登记、境内责任人待包装确认。",
+    "153:d0885268:ae5ed884": "系列资料介绍美国Fromm Family Foods，品牌称家族经营、自有工厂，列Milwaukee与Columbus生产地点；Surf & Turf本款原产地、进口登记与批次标签待确认。",
+    "322:43b112e3:6dc38217": "国产；资料标示宣城市福贝宠物食品有限公司，地址安徽省宣城市。许可证栏为“123123123”，不能作为有效许可证编号；完整地址与真实许可证待包装确认。",
+    "179:2ccfab5:befbfc29": "国产；资料标示宣城市福贝宠物食品有限公司，地址安徽省宣城市。许可证栏为“123123123”，真实编号待包装确认。",
+    "165:831f2407:646418b": "国产；资料标示宣城市福贝宠物食品有限公司，地址安徽省宣城市。许可证栏为“123123123”，真实编号待包装确认。",
+    "184:7432b5da:b39641be": "国产；资料标示宣城市福贝宠物食品有限公司，地址安徽省宣城市。许可证栏为“123123123”，真实编号及本款包装对应待确认。",
+    "62:c6d5e47c:b5e08068": "资料另列鲜鸡肉、鸡肝及鸡心等原料供应商；成品生产企业与许可证待包装确认。",
+    "114:d143c84c:9d6487a8": "老年款成品生产企业、完整地址与许可证待包装确认；原料供应商不作为成品工厂依据。",
+    "91:d4625929:e206d79d": "已确认山东汉欧代工；具体企业、地址与许可证以本款包装为准，检测报告中的委托方不直接作为生产厂家。",
+    "226:8c96431a:f903633e": "国产，代工生产。生产厂家烟台中宠食品股份有限公司；地址山东省烟台市莱山区霞光路1588号；许可证鲁饲证（2022）06144。",
+    "101:94aa7531:7bea03ad": "国产；生产厂家泰安市国泰民安宠物食品有限公司；地址山东省泰安市岱岳区范镇经济产业园；许可证鲁饲证（2023）09083。",
+    "69:4427605:eae8a1c1": "国产；生产企业、地址与许可证待包装确认。",
+    "170:62b9bdf:32493983": "国产；系列资料标示浙江科盛宠物食品有限公司，具体款式的完整地址、许可证与批次包装待确认。",
+    "71:c8ee92af:a27d0a53": "国产；生产企业、地址与许可证待包装确认。",
+    "76:67a1b990:84bc769c": "国产；生产企业、地址与许可证待包装确认。",
+    "80:b34520ee:489547d2": "国产；系列资料标示浙江科盛宠物食品有限公司，本款地址与许可证待包装确认。",
+    "98:9dbb5c3a:8b1ada3e": "品牌介绍福建／漯河／辽宁三厂协同，批次可按生产日期后的FJ／LH／LN代码区分。现有资料混入犬粮标准与规格，具体猫粮生产信息仍以对应包装为准。",
+    "67:4ed251ea:62a39c96": "国产；成品生产企业、地址与许可证待包装确认。",
+    "67:19523e41:155dc655": "国产；成品生产企业、地址与许可证待包装确认。",
+    "67:c2f2e24e:7b27919a": "国产；成品生产企业、地址与许可证待包装确认。"
+  },
+  "traceability_raw": {
+    "67:b439e25b:2d37f1ef": "品牌资料列鱼油、维生素、酵母、鸡肉及三文鱼供应商，具体见品牌介绍；未逐款标明供应对应。",
+    "27:99e83bc5:ac390af1": "原料来源为系列共用信息，本款具体供应商与地址未标明。",
+    "277:b94c2cf5:6de31f39": "K系列共用供应表中，与本款已列原料对应的供方：鲜鸡肉—春雪食品集团股份有限公司、山东仙坛食品有限公司、烟台瑞东食品有限公司；全脂绵羊乳粉—上海普洛钦国际贸易有限公司。属于系列候选供应方，未证明本款或批次实际供货。",
+    "251:8803964a:d4725ebe": "OK01资料列示：鲜鸡肉及鲜内脏—正大食品；0乳糖牛乳粉—Valio；DHA—Roquette罗盖特；鱼油—挪亚圣诺；绵羊乳粉—上海普洛钦；蛋黄粉—大连绿雪。品牌另介绍婴幼儿食品供应背景；完整法律主体及批次实际供应未确认。",
+    "41:63d99a0f:5e3cdc0b": "鲜肉、冻肉及内脏比例按本款配方记录；其他部分为同阶段共用资料。"
+  },
+  "market_position_raw": {
+    "22:89b8713e:e3e1368a": "",
+    "18:a1bbf18:4283f884": "",
+    "2:9207e9bf:b901e23b": "",
+    "123:1173b35d:24de2a39": "品牌称全网累计热销猫粮2.16亿斤、猫罐头3.88亿罐、服务养宠用户1000万；为品牌累计口径，非本款销量，统计时期未标明。",
+    "119:e55bf2a8:ee86a3b4": "品牌称全网累计热销猫粮2.16亿斤、猫罐头3.88亿罐、服务养宠用户1000万；为品牌累计口径，非本款销量，统计时期未标明。",
+    "126:16e5d80b:87f9bc67": "品牌称全网累计热销猫粮2.16亿斤、猫罐头3.88亿罐、服务养宠用户1000万；为品牌累计口径，非本款销量，统计时期未标明。",
+    "156:85859ee2:31c14f8e": "品牌引用2026-04-13齐鲁公证报告，称累计热销猫粮2.16亿斤、猫罐头3.88亿罐、服务用户1000万；为品牌整体数据，非本款销量。",
+    "153:b23f347c:2c99aa28": "品牌称高纯鱼油猫粮全网销量第一，引用艾瑞咨询证明；资料出现2025年1–6月与1–8月两种统计期间，范围待确认。",
+    "59:5eb5a6cd:f0c21949": "品牌店铺称累计服务会员300万+，来源为生意参谋销售统计；非本系列或本款销量。",
+    "126:d621392:e9b7840e": "",
+    "14:2337d262:1c29cdf6": "",
+    "29:6b996d5b:977a345f": "",
+    "80:662590c7:bf5a4da3": "品牌称2025年1–11月上市11个月销售88万+袋，来源为品牌后台统计；未拆分鸡／鸭口味。",
+    "17:d7e297e:b443db2": ""
+  },
+  "brand_endorsement_raw": {
+    "98:22eda3b2:a77ee8a6": "资料展示CTI华测检测片段；样品、批次及日期未明确，关键消化率见对应指标。",
+    "2:9207e9bf:b901e23b": "",
+    "40:979787c:50c8c708": "系列列示8项相关研究文献；文献引用不代表本款完成同类喂养试验。",
+    "65:a9c776bb:3bf7e157": "品牌展示SGS／华测检测及GB/T31217-2014标准；检测编号与具体报告未完整收录。",
+    "81:ef9d842f:4de2a333": "资料展示CTI华测检测，胃蛋白酶消化率96.2%；报告编号、样品及委托方对应待确认。",
+    "91:1d242dfb:f4a765bf": "资料展示CTI华测检测，胃蛋白酶消化率93.6%、鲜度检测16.6mg/100g；品牌称与南京农业大学动物医学院团队共研。",
+    "72:ba02c6ee:2374842a": "系列介绍批次跟产、原料溯源与第三方检测；未收录鸭肉口味独立检测结果，不引用鸡肉款数值。"
+  },
+  "animal_ingredient_ratio_raw": {
+    "74:9870d64b:9e3fec07": "≥95.1%（动物源性成分，品牌配方声称；鲜鸡肉≥86%为另一指标）",
+    "38:ab5067f5:356d6ac9": "93.6%（动物性原料，品牌声称；鲜鸡肉88%为投料比例）",
+    "74:b86d5fc1:9efc1005": "≥75%（动物性原料；70%含肉量为另一口径）",
+    "166:90f4e3e7:280ecc4b": "90%（两口味共用的熟制前投料声称：鲜肌肉70%、带骨肉10%、鲜内脏10%；非成品生食比例）",
+    "37:7f6dbdf4:500edd48": "80%（系列共用投料声称）"
+  },
+  "animal_protein_ratio_raw": {
+    "54:55918ebb:17ef0c7f": "70%（品牌声称，分母与测定方法未标明）",
+    "89:cd6b718e:2658bf72": "≥80%（以金标磷虾口味为基准；分母与测定方法未标明）",
+    "85:d6f49e4e:7206b9ea": "90%（包装标示，分母与计算基准未标明）"
+  },
+  "supplement_title": {
+    "6:7fa469cd:e82faf71": "RC颗粒尺寸",
+    "31:c9125b01:c746b99d": "野生捕捞鱼款脂肪标示差异",
+    "8:7da492e3:aef035a7": "RB家禽颗粒尺寸",
+    "14:7e973acd:e5a2bc1": "储存条件",
+    "14:ef6df03d:fb6ebb31": "羊乳灌注与奶球结构",
+    "19:9e6f3df2:529a9ce6": "储存条件",
+    "20:b26eed16:8dd11f2": "主粮与冻焙生骨肉组成",
+    "32:1756b29c:5e12efc0": "干物质基准与灰分差异",
+    "13:d343bcfc:c4fe6e18": "包装升级与成长粉",
+    "12:818c4056:d49cdf92": "K00颗粒尺寸差异",
+    "14:9be8c91b:f82a68ff": "新鲜度与标准展示",
+    "29:8159a2bf:f5fcd823": "7+款原料来源范围",
+    "10:b13eb18:311e303c": "96项检测",
+    "11:87a5ea2c:d8060508": "果蔬与油脂配方介绍",
+    "11:c43d11a9:4a69dd05": "鲜鸡肉投料换算",
+    "11:61166857:4cdb8d9b": "联合实验室",
+    "15:d0c9d061:8734b315": "营养设计理念",
+    "15:1a6cd34:ce8bd338": "保存与包装",
+    "13:40692e01:32f6883d": "蓝袋汉欧款配方与保证值"
+  },
+  "supplement_text": {
+    "61:8f2859d:85b9c769": "主粮颗粒标示7mm，另有7–8mm概述；属于资料示意尺寸。",
+    "113:9e07ca68:6795aed4": "选粮对比表粗脂肪≥14%，成分分析保证值表为≥15%；两处粗蛋白均≥35%，未标版本或改版时间。",
+    "68:f24d614:73d19d10": "主粮颗粒标示7mm，另有7–8mm概述；冻干块约16mm。",
+    "152:fde0d6c8:494660fc": "同商品共用参数标示常温；幼猫款独立包装的详细保存说明未收录。",
+    "172:ec88d82e:df0cc62a": "同商品共用参数标示常温；烘焙款独立包装的详细保存说明未收录。",
+    "224:797cc3b1:b829826d": "品牌称除原料自带水分外，仅灌注液体羊奶；5%“奶球”为包裹奶壳的球形主粮。“100%鲜肉源”指肉类投料来源，非整粮100%肉；“0肉粉”“0色素”为不额外添加的品牌声称。",
+    "205:229b5f86:545ce162": "商品参数标示常温，包装展示拉链密封设计；详细开封保存条款未确认。",
+    "154:f70ac6f4:66be0d60": "90%主粮与10%冻焙生骨肉分别列配方；后者自身含鲜鸡肉84%、红薯粉10%、蛋黄粉3%及鸡油。冻焙部分的比例不是整包原料占比。",
+    "203:afc037d7:abdaa09b": "成分表明确以干物质计：粗蛋白≥42.6%、粗脂肪≥16.8%、粗纤维≤5%、水分≤10%、钙≥1%、总磷≥0.8%、牛磺酸≥0.3%、水溶性氯化物≥0.3%。粗灰分详情表≤10%，包装图≤9%；本库展示详情表值，差异待对应包装确认。",
+    "143:8804faf0:bc762edc": "品牌称K系列仅升级外观、配方与营养不变，过渡期新旧包装随机发货。K00所示500g包装含干粮485g、冻干粉15g；成长粉独立包装标示15g、保质期18个月。",
+    "75:7f76520b:8f4b01f7": "选粮表写5mm四叶草颗粒，产品专页另写6mm；两处存在差异，实际以对应包装为准。",
+    "155:ba2e94eb:43f0c597": "金盾系列介绍SGS验证、171项综合评级“卓越”，并称营养高于AAFCO标准2–9倍、安全指标满足中欧美日限值、新鲜度四大生物胺“0检出”。属于系列共用宣传，样品与检出限未标明；未检出不等于绝对不含。",
+    "265:14e72c17:bd48400b": "7+款资料展示真鲜肉、新西兰羊乳粉、冰岛鱼油及帝斯曼维矿组合，未列具体供应企业。配方含小麦水解蛋白（谷氨酰胺肽≥25%）1000mg/kg、乳清蛋白粉（肽≥25%）1000mg/kg、鲜鸡心2%，未列水解鱼蛋白粉；不沿用固毛护肠款的供方清单。",
+    "83:bf44ef1b:b8c4a797": "品牌称96项检测包含入场安全检测50项、营养检测46项；未收录本款每批完整检测报告。",
+    "232:37cb4443:1080899f": "品牌介绍6%鲜果蔬、5%原生油脂，强调膳食纤维、β-胡萝卜素与Ω-3／Ω-6，并宣传肠胃、毛发及体态管理。“高蛋白高营养”与麦富迪全价天然猫粮比较；具体原料比例以本款配料表为准。",
+    "117:e34cd2b6:70df69e2": "品牌以200g／块换算，称一袋约投入2.4kg鲜鸡肉、相当于至少12块；不表示成品含12块完整鸡胸，也不适用于所有包装规格。",
+    "230:4b058c17:7d699a33": "品牌列示霸弗犬猫食谱产业研究院（南京农业大学）、乖宝×华大科技联合实验室、乖宝×聊城大学肠道微生态联合实验室、江南大学—麦富迪犬猫天性营养创新研究院、山东省绿色营养宠物食品工程实验室。属于集团合作背景，非本款分别经五家检测。",
+    "141:24ba66d6:7b8ad14a": "品牌以“食鲜是猫咪的天性”介绍鲜肉与消化吸收设计；相关生理数字未独立核实，不作为本款功效依据。",
+    "122:34ef8bc2:66e929fe": "商品参数标示常温、保质期18个月。7.2kg大包装内含900g×8个独立内袋，外袋无密封设计；1.5kg与4.5kg为单袋。开封后的具体保存要求未收录。",
+    "272:80c3b43c:1590ce50": "页面对马海乐身份列863计划核心科学家、卫仕宠物营养研究院核心科学家、江苏大学食品物理加工研究院院长；四大方向为动物营养、食品工程、细胞分子、代谢研究。PETCC称全球公益性平台，向全球科研人员/生物医药企业免费开放犬猫细胞系，含Nature Nanotechnology在内12篇期刊研究致谢，截止2025年开发16个宠物食品功能检测/评价方法、创建产品质量大规模评价追踪体系。所有为页面科研能力宣传，不当本款成品临床验证。",
+    "271:d199699d:9783d321": "023.jpg 原料组成含量递减：鲜鸡肉27%＞鸡肉粉27%＞鸭肉粉12%＞马铃薯淀粉6.6%＝红薯粉6.6%＞鸡油6.2%＞木薯粉5.3%＞三文鱼4.4%＞鱼油0.8%＞蛋粉0.5%＞啤酒酵母粉0.1%，纤维类与矿物类无百分比按原文留白。保证值表原文：粗蛋白质≥40.0%、粗脂肪≥15.0%、粗灰分≤10.0%、粗纤维≤5.00%、水分≤10.0%、钙≥1.00%、总磷≥0.80%、牛磺酸≥0.20%、水溶性氯化物（以Cl⁻计）≥0.30%，表头为「除水分外，以干物质计」。",
+    "122:a1fe4674:8adb5f90": "公开测评将兔三鲜鲜兔款代工方指向山东省国宠宠物食品有限责任公司，介绍其2020年成立、年产2万余吨、自动化烘焙生产线及ISO9001等体系；具体生产关系待本款包装确认。",
+    "170:e58d549c:23dbaaa8": "公开资料将秒换烘焙款生产方指向泰安泰宠宠物食品有限公司，所列许可证鲁饲证（2020）09031，与商品资料鲁饲证（2023）09082不一致，待本款包装确认。",
+    "356:99d60a1d:ac7abdd9": "品牌主文称“280亿+益生菌”，未标明每公斤／每袋等基准；脚注列地衣芽孢杆菌1.4×10^10CFU/kg、植物乳杆菌1.0×10^7CFU/kg，合计约140.1亿CFU/kg，两处口径无法直接对应。另标灭活嗜酸乳杆菌后生元6.0×10^6个/g。"
+  },
+  "supplement_scope": {
+    "17:451bad56:d9c63a42": "RC对应款，不含RB冻干块。",
+    "57:b2106798:87f70f54": "本库按保证值表展示≥15%；实际以对应包装为准。",
+    "21:b75fe178:f4358b6c": "仅RB家禽款。",
+    "19:a5f1f66b:476d89c7": "卫仕时光幼猫款。",
+    "14:772a0a21:ea75574d": "卫仕时光烘焙成猫款。",
+    "13:97f5700:5a4c49cc": "山海乳铁羊奶烘焙粮。",
+    "15:7162a280:8f0616bc": "星速幼猫鸡肉款。",
+    "33:d5ba3c5a:d07943e6": "仅猫大圣兔三鲜鲜兔款。",
+    "39:f8dd66dc:185525a0": "仅纯福新升级鸡肉款。",
+    "31:fb79adaa:d4da6e7e": "K00／K01／K01 PLUS，非OK01。",
+    "5:494b4721:25b1f1c5": "仅K00。",
+    "30:eeea982d:71a338c9": "金盾系列共用资料，非逐款送检证明。",
+    "65:c4718e5d:96583e39": "仅7+款。",
+    "40:4771b1e2:26a3483e": "原生鲜肉鸡肉／鸽肉共用介绍。",
+    "30:95d62c9a:9f4db806": "仅原生鲜鸡肉款。",
+    "49:9def692a:9841ff46": "品牌／集团资料。",
+    "47:ad812c5e:c9799a12": "品牌设计理念。",
+    "54:3953dd80:f853297c": "原生鲜肉两口味共用参数。",
+    "18:749d8379:d922b88d": "仅O90。",
+    "35:c395d347:fd13e59b": "仅OXFIT原料层面研究与模拟，不属于整粮试验。",
+    "57:ab7ecc2b:645e7177": "仅固毛护肠款；益生菌数量存在计量口径差异。"
+  },
+  "marketing_claims_raw": {
+    "333:a4d003d4:9a9f5d90": "品牌介绍低脂低卡、添加L-肉碱400mg/kg；与普通日粮相比脂肪摄入−36%、碳水摄入−54%，淀粉实测13.7%，热量约少600大卡（本品≥3643kcal/kg，对比日粮≥4250kcal/kg）。53%高粗蛋白为2025-12-20批次实测宣传，非保证值；98%优质肉蛋白为页面声称，分母未标明，非98%肉添加量。定位绝育／肥胖成猫体态管理。",
+    "128:9133a311:16a96815": "品牌介绍幼猫配方含15%生羊乳、50%鲜肉、90%动物成分，生羊乳液态入料，含乳寡糖MMOs、乳铁蛋白／免疫球蛋白及母乳菌相关配方；100g独立包装。“低敏、易吸收”为品牌声称，以上比例仅适用幼猫款。"
+  },
+  "format_raw": {
+    "12:7a01733a:18e5e53e": "膨化粮",
+    "25:ab7d2697:b85f192b": "膨化粮＋冻干生骨肉／冻干鸡肉碎",
+    "30:6d58d773:7bd41fcf": "膨化粮＋额外2%冻干鸡肉碎",
+    "13:9db20834:ac103f58": "膨化粮",
+    "13:697a1c05:83aeb181": "干粮＋冻干（品牌双拼介绍）",
+    "23:e4092229:ea837e0d": "烘焙粮",
+    "41:ba39751b:e9c262c7": "烘焙粮＋10%冻焙生骨肉",
+    "26:8bd6a02:4fb01c8e": "烘焙粮",
+    "20:c71da372:a9eb53a6": "膨化粮＋额外2.5%冻干鸡胸肉",
+    "13:5ecaaff:525e62b": "烘焙粮，颗粒直径约7mm"
+  },
+  "other_guaranteed_analysis_raw": {
+    "694:538bbf45:1ade4871": "粗纤维≤5.0%;水分≤10.0%;粗灰分≤7.5%;牛磺酸≥0.1%;总磷≥0.5%;钙≥0.6%;代谢能 3610 kcal/kg；另有Midwest Laboratories单份样品实测，不能替代标示保证值。",
+    "707:a08b790f:3602a8fb": "粗纤维≤5.0%;水分≤10.0%;粗灰分≤7.1%;牛磺酸≥0.11%;总磷≥0.6%;钙≥0.8%;代谢能 3730 kcal/kg；另有Midwest Laboratories单份样品实测，不能替代标示保证值。"
+  }
+};
+const any={"120:2108eb90:4b145adc":"膨化颗粒基底，表面添加生骨肉涂层／冻干粉；HPP为高压杀菌处理。","96:2c327e77:c472e9bb":"膨化主粮搭配冻干块；HPP为高压杀菌处理。","56:6b3e9efc:1f17a750":"冻干三拼结构；品牌介绍以酶解将大分子蛋白分解为小分子。","40:c1494847:e6d178f3":"Z-MicroSteam微蒸风干：先微蒸，再以风干去除多余水分。","47:642735aa:dfc19356":"Z-MicroSteam微蒸风干：先微蒸，再温和风干。","21:6df069f9:edbc32b5":"Z-TWINTECH双重风干，低温慢风干。","14:4060a6b2:cd5cb3ce":"品牌介绍采用“营养定点释放技术”。","57:a6e7b4b0:32c48cac":"原肉直灌、−18°C低温锁鲜；傲悦形颗粒，面向成猫。","57:b3738264:bc16e6f8":"原肉直灌、−18°C低温锁鲜；橄榄形颗粒，面向成猫。","56:5e6f3456:5e1bb5fa":"原肉直灌、−18°C低温锁鲜；饼形颗粒，面向幼猫。","37:2a269e7f:674294f3":"原肉直灌、−18°C低温锁鲜。","50:2d93015e:849a299a":"原肉直灌、−18°C低温锁鲜；三角形颗粒。","54:89d36495:1ffdc5a9":"原肉直灌、−18°C低温锁鲜；方形／饼形颗粒。","66:473bff34:e86c59a0":"OPTIDIGEST配方；原肉直灌、−18°C低温锁鲜；方形颗粒。","51:8ca46964:d279f3c8":"夹心结构：干粮搭配4%冻干鸡肉松。","45:8d15e92e:f3278ffa":"干粮搭配2%冻干生骨肉。","131:34b17375:e0ec4d51":"鲜鸡肉直采，0–4°C冷链运输，采用加厚铝塑锁鲜包装；主成型工艺未标明。","26:8c2c49e1:7de5adbd":"品牌介绍采用−35°C冻干锁鲜工艺；主粮基底的成型方式未标明。","51:9365bd59:ef257f55":"品牌介绍采用−35°C冻干锁鲜工艺；主粮基底的成型方式未标明。","71:a2a3b1ca:118e1556":"冻干注心：以高速控压内嵌工艺，将主食冻干嵌入鲜肉主粮颗粒。","31:38fdc9e4:19232480":"冻干注心：以高速控压内嵌工艺，将主食冻干嵌入鲜肉主粮颗粒。","41:8208d6b6:e8e8773a":"冻干注心，品牌介绍添加猫源菌；未给出膨化成型参数。","192:d30fff6:b80097a2":"三段式慢焙：65°C塑形→85°C熟化→70°C杀菌；品牌称不喷涂油脂、颗粒表面干爽，并采用冻干挂粉内嵌结构。各段时长未标明。","27:49570c0b:43fe467":"低温烘焙；鲜鸡肉采用乳化处理，鲜带骨鸡肉采用酶解处理。","42:45a31f84:5e8c4eb8":"膨化粮。","35:e9221c5a:a5a8c34e":"膨化粮。","35:3c9c77ff:f55f34d3":"膨化粮。","29:449bccd9:3c45175":"鲜肉低温乳化、双螺旋膨化；添加1%冻干鸡肉末包裹。","78:195e3654:27a1c9f0":"三段式变温烘焙：低温预热→高温灭菌→恒温烘焙；品牌称不喷油。颗粒约7.1×6.7mm、厚约2.8mm，表面有凹陷纹理。","60:1f9a0f2:169d1d16":"低温冷压结合烘焙，标示加工温度不超过90°C；品牌称减少油脂喷涂。","24:60b561b7:3d3c4e63":"低温湿法、酶解处理；品牌称用于改善消化。","33:72f01579:b6898755":"低温湿法、酶解处理。","26:f50709fd:729d54f1":"未标明具体工艺。","43:66efdde1:59a40385":"酶解处理，将动物原料中的大分子蛋白分解为小分子；酶解鸡肝用于增加风味。","118:5dac24b7:69872ff3":"生物酶解处理；品牌介绍采用三步酶解、微米级破壁与低温乳化，并搭配螺旋藻、草本和双重益生元。","25:407c67a6:bf233712":"膨化粮搭配冻干；未给出具体成型参数。","79:399768aa:56eb7746":"膨化粮系列；部分款式额外添加冻干，具体以本款配料为准。","84:2fd09b94:65e9da58":"膨化粮；添加木瓜蛋白酶50U/g、脂肪酶50U/g。","24:778f318b:d3cd878f":"低温烘焙；品牌称使用鲜羊乳灌注、不加水。","10:aeb737a0:4e2161ac":"鲜肉酶解处理。","10:2d93bf00:630181cc":"鱼肉酶解处理。","65:16739f4a:3651f5b6":"全羊乳灌注，品牌称只用生羊乳、不加水；搭配乳铁蛋白、益生菌和草本。","45:5ae7e376:fa173d82":"使用温格尔高鲜肉膨化设备，鲜肉直接入料。","11:b07055d4:ba0c9e10":"酥化、酶解；品牌称不喷油。","22:98603dd1:586d7d15":"酥化、酶解；品牌称不喷油。","56:fd80ee20:97007214":"夹心烘焙，添加5%复配生骨肉冻干。","96:cb2e3ea:89126b6e":"65°C慢烘，FD冻干牛乳夹心；乳糖酶水解48小时，采用三相卧螺分离、低温真空鲜肉浓缩与低压低温处理。系列资料称不喷涂油脂、不加肉粉、冻肉及谷物。","175:af29c589:3af90a7d":"鲜肉烘焙；系列介绍三相卧螺分离、低温真空鲜肉浓缩，以及低温塑形→中温熟化→中高温增香灭菌的三段工艺。品牌称浓缩工艺为专利技术，未列专利号和具体温度／时长。","181:1ed0033e:4afb51b2":"鲜肉烘焙；系列介绍三相卧螺分离、低温真空鲜肉浓缩，以及低温塑形→中温熟化→中高温增香灭菌的三段工艺。品牌称浓缩工艺为专利技术，未列专利号和具体温度／时长。","50:d1a70924:65b7dd0":"12小时慢烘；三段式烘焙：75°C塑形→90°C熟化→85°C脱水增香。","55:882f0958:81b0e214":"鲜肉烘焙，包装标示90°C；品牌称低温喷涂与冷却用于保留乳铁蛋白活性。","54:3254fdc0:7ff5f4e4":"品牌介绍采用三重锁鲜技术，展示专利号ZL202111678471.4；专利适用范围待确认。","28:a9710c7f:57752fd3":"低温烘焙；品牌称不喷油。","19:9758567e:45d2ef42":"曲线低温慢烘，酥脆颗粒。","44:5c0e1139:96d67e85":"主成型工艺未标明；品牌以“全鲜肉”“奶肉双蛋白”“酥心圈”介绍产品。","19:757ec3a6:be40b66a":"全鲜肉膨化。","40:12ff7494:7a849850":"系列介绍充氮离氧包装、双螺旋杆挤出与低温真空镀膜。","38:60624923:a159adf7":"系列介绍充氮离氧包装、双螺旋杆挤出与低温真空镀膜。","46:37d9b178:b7b56494":"系列介绍充氮离氧包装、双螺旋杆挤出与低温真空镀膜。","228:4228f103:3767128f":"包装标示冷灌注（COLD INFUSION）、不加人工防腐剂及保护性气氛包装；同商品资料介绍水解鱼蛋白的预消化处理。气体配比与冷灌注参数未标明。","148:d7686ee9:f405fd45":"包装标示冷灌注（COLD INFUSION）、不加人工防腐剂；同商品资料介绍水解鱼蛋白的预消化处理。具体冷灌注参数未标明。","38:3e4918f5:4c3f4ad1":"品牌介绍分段烘焙60–90°C、鲜肉乳化与酶解，称不加肉粉和冻肉。","42:f825f5d3:adba0097":"具体加工工艺未收录。","16:4d6b6130:60e1c3c4":"酥脆颗粒。","34:4cf37716:e66b39c2":"品牌介绍鱼类原料与颗粒适口性；具体加工工艺未收录。","13:731fddf0:38d805b4":"具体加工工艺未收录。","50:d041b4d4:9a957768":"品牌介绍颗粒兼顾硬度与易碎性；具体加工工艺未标明。","56:c0b09055:de729259":"约9mm颗粒，面向成年猫；品牌称有助咀嚼及口腔清洁。","16:1f64ce28:a4f48a9c":"具体加工工艺未收录。","23:d567cb0f:43c78e73":"约5mm幼猫颗粒；品牌称不额外添加人工塑形助剂。","13:33813f13:927195f":"品牌介绍“双重酥脆”颗粒；具体加工工艺未标明。","35:e79e3a71:df9e34d5":"烘焙粮。","65:3b3d8140:55122f4":"烘焙粮，搭配10%“冻焙生骨肉”部分。","24:b7546c30:b31e7a14":"膨化粮；具体温度未标明。","24:87bead1c:5b7d6e10":"经典无谷干粮；具体温度未标明。","37:40b7214:118b7c40":"干粮搭配冻干鸡肉、鸡肝及鸡心；基底干粮成型方式未标明。","72:bdf87247:d0937b93":"品牌介绍HPP低温超高压处理，称压力相当于5倍11000米海底压力；HPP属于杀菌处理。","44:538afa:3297fbbe":"冻干喷涂；品牌介绍HPP低温超高压处理，称压力相当于5倍11000米海底压力，并展示USDA认证声称。","152:9b7efd31:1904255":"膨化熟化后冷却，再喷涂油脂；品牌称对每批颗粒脂肪含量进行在线质量控制，并以此介绍营养保留及无需辐照的特点。","48:36716eae:7a5a3092":"系列介绍55–85°C慢煮，再低温烘干成型；未给出本款独立参数。","33:ee260e12:4b65939e":"低温慢煮系列；未给出本款独立参数。","47:72867fac:20baf640":"膨化粮；具体工艺参数未收录。","69:4c38b6aa:f53c5156":"膨化粮；品牌另介绍鲜肉投料与40分钟冷链锁鲜。","70:3348771f:9d287e1b":"膨化粮；品牌另介绍进口鲜肉与0–4°C冷链锁鲜。","50:380fec24:c8e6a450":"35%鲜鸡肉经酶解处理。","47:363842db:f360a90f":"17%鲜鸡肉、18%鲜兔肉分别经酶解处理。","42:89c58a0:d8cfeab4":"35%鲜鸡肉经酶解处理。","32:9ca3069d:e0e9fab9":"膨化粮；具体工艺参数未收录。","120:80080d89:847dfddd":"97%膨化粮搭配3%鸡肉羊奶冻干粉；品牌介绍鲜肉酶解与低温鲜肉直投。24小时静置展示漏油率由3.5%降至1.6%，图示下降56%。","50:fe73520:d54b25dc":"97%膨化粮搭配3%冻干鸡肉绒；品牌介绍低温鲜肉直投。","64:70c555c0:c9492bbc":"97%膨化粮；品牌介绍低温鲜肉直投。","43:fb27b0cd:8a2c7211":"97%膨化粮；品牌介绍低温鲜肉直投。","46:b0002014:947bd440":"乳化鲜蒸；未给出本款独立温度与设备参数。","56:f3bd8585:c8b43a1":"鲜肉乳化→闪蒸3分钟→低温慢烘；品牌展示营养保留率≥98%、出油率约0%。","122:36384468:e7e1418c":"鲜肉乳化成MVP蛋白粒，调制制粒→闪蒸3分钟→慢烘形成多孔颗粒；展示工艺证书IR-RCL-2025-067。老年款独立温度／设备参数未标明。","45:71c525ef:1d32f9ab":"鲜肉酶解；0–4°C锁鲜运输，品牌介绍鲜肉短时到厂。","59:ce78303a:4e999876":"鲜肉酶解、冻干添加与“鲜碎”工艺；0–4°C锁鲜运输，品牌称30分钟到厂。","23:81a5ad8c:a407ab80":"膨化粮；具体工艺参数未收录。","52:a3aafdc1:241d4615":"约8mm直径、4mm厚的薄圆形颗粒；具体成型工艺未标明。","46:55f1d340:efba5a34":"膨化粮，颗粒约8mm；品牌说明颗粒大小／形状可能有1–3mm自然差异。","39:5df70825:1b7eeb11":"FD冻干，乳基冻干可复水；品牌介绍加水形成羊奶泡粮，主粮加工方式未单独标明。","47:b1e322b6:afecf1ca":"鲜肉低温烘焙，主粮97%搭配独立分装冻干3%；品牌介绍液体酸奶及猫源乳酸菌，可干湿两吃。","31:a082b7ea:51082aee":"90°C低温慢烘，空心夹心颗粒。","30:22c6eed5:6829dc09":"低温烘焙；系列介绍90°C慢烘及夹心颗粒。","16:69aee8f3:b3f583e7":"低温烘焙。","37:ffcc2c45:49216f71":"主粮90%搭配冻干生骨肉6%、冻干鸡肉碎4%；详细加工方式未标明。","23:927d2e18:8eb1c484":"膨化；品牌介绍“净油锁鲜”工艺。","22:8b4db043:2a7a32c7":"膨化，额外添加10%冻干；品牌介绍“净油锁鲜”工艺。","57:624faf0:b2b29c5c":"烘焙；品牌展示真空烘焙技术专利号ZL202210651287.9，专利适用情况待确认。","21:311de6b7:15051873":"幼猫烘焙粮，奶泡、粮与冻干三合一结构。","26:12a98cae:df49502a":"蜂巢式多孔颗粒；品牌称增加胃液接触面积、帮助消化。","232:9f2b3a0e:707597d2":"鲜肉烘焙；0–4°C冷链、到厂即产。品牌介绍真空烘焙、360°热风循环、无辐照及自动化产线，展示专利号ZL202210651287.9。牡蛎低温研磨后注入粮芯；具体烘焙／注心温度与时长未标明，专利适用情况待确认。","226:26f01aaa:5572746":"鲜肉烘焙；0–4°C冷链、到厂即产。品牌介绍真空烘焙、360°热风循环、无辐照及自动化产线，展示专利号ZL202210651287.9。先烘烤外壳，再低温注入轻体成分；具体温度与时长未标明，专利适用情况待确认。","85:d72cff1f:9ddcfe9b":"离乳奶糕，主粮97%搭配成长粉3%，适用于1–4月龄幼猫；主粮成型工艺未标明。","172:edd318f1:1f538f15":"幼猫鲜肉烘焙粮，主粮95%搭配冻干5%；0–4°C冷链、到厂即产。品牌介绍真空烘焙、360°热风循环、无辐照及自动化产线，展示专利号ZL202210651287.9；具体温度与时长未标明，专利适用情况待确认。","24:f5532f3e:ae4320da":"鲜肉酶解处理。","37:634d9685:15b3bd91":"4S乳化鲜蒸：鲜肉乳化→闪蒸灭菌180秒→恒频慢烘→真空冷喷。","66:b2b1deab:674f8b07":"膨化粮搭配冻干鸡胸肉与冻干生骨肉。","79:f850ebd5:590e7429":"膨化粮搭配冻干；黑标2.0添加2%，2.0 PLUS添加10%。","53:fff47d0:ee97682c":"膨化粮搭配冻干三文鱼磷虾饼与冻干鸡肉。","54:161a74ff:efe411c3":"膨化粮搭配冻干。","54:eadd2d31:de3570c5":"膨化粮搭配冻干。","55:676a95f6:f92e5bfa":"膨化粮搭配冻干。","49:481460f1:ff719d75":"三段式烘焙：90°C灭菌→85°C锁鲜→70°C慢烘；品牌称不喷油，羊奶肉松为冻干夹心。","64:28b41d04:8695d090":"膨化粮，添加10%冻干组合。","44:5db1c875:69b46f99":"烘焙生骨肉，熟化后干燥成型；品牌介绍120秒闪烘锁香、三段温烤。","15:98f56b93:9095b36f":"具体加工工艺未收录。","26:4956ef33:18b85487":"酥化减油、低温烘焙；品牌介绍活菌包埋专利技术。","54:9922fec4:fd60ed18":"鲜肉酶解，90%营养干粮搭配10%畅护粒；最终混合整粮的独立保证值待补。","19:54e1f296:b0c95f3a":"乳化破壁、二次喷涂。","205:ad02659:e03bea65":"鲜肉低温轻烘，品牌标示全程平均温度88°C、6TCS六段控温杀菌，并称不喷涂油脂。平均88°C不代表每段均为88°C。","179:79ebf56e:2e1d3442":"三段式烘焙：85°C锁鲜→90°C熟化灭菌→80°C增香；品牌称与膨化相比温度较低、无需额外辐照。","204:9c78b9e:a746861a":"7+大龄款三段式烘焙：85°C锁鲜→90°C熟化灭菌→80°C增香；品牌称无需额外辐照。","31:334b0846:14160a7a":"85°C低温烘焙，三段变温：锁鲜→灭菌熟成→脱水增香。","40:391febd8:3d8a2acc":"品牌介绍自研专利烘焙、变温慢烘与立体变温智能隧道炉。","52:daf515f:359a6f2b":"品牌介绍自研专利烘焙、变温慢烘与立体变温智能隧道炉，有效烘焙长度约80m。","24:3cf5717e:36333b02":"膨化粮；具体工艺参数未收录。","36:4658ae3a:f5573706":"膨化粮；具体工艺参数未收录。","30:edde5d32:c6a23706":"70–90°C低温慢烘；品牌称不喷油。","99:1b401239:5d4504f5":"温和循环鲜蒸，之后低温慢烘脱水。","44:c5c190e6:ba2ecb22":"主粮搭配独立包装主食冻干；具体成型参数未标明。","26:919903d8:49f93a84":"90°C低温烘焙成型；品牌称不加肉粉、无需后喷涂。","59:297688a1:7ea07c25":"鲜肉直接入料、低温烘焙；品牌称不加肉粉，海产原料急冻后从码头经冷库运输至丹东工厂。","45:8a6d0578:4dca550c":"低温烘焙；原料急冻锁鲜，从养殖场经屠宰场运输至自有工厂。","30:5e8c2955:80047f59":"产品标题标示烘焙；详细参数未收录。","27:4ed7601c:9635efe0":"90°C低温烘焙成型；品牌称不添加肉粉。","90:ebadc8c9:bc7df3dd":"气爆处理：高温蒸汽→气爆营养释放。品牌展示专利申请号202310234787.7，称食材粒径降低44.21%、表面积增加120%+；属于工艺展示。","20:94eb22eb:2ca476a7":"品牌介绍真空喷涂；主成型工艺未标明。","43:472fe23f:9e33496b":"超微乳化，使用Wenger TX-85高鲜肉直灌设备；品牌称“不进油炸肉粉”。","119:7fcabca2:e4f9d6c6":"三段式轻度烘焙：65°C塑型→85°C熟化→100°C灭菌增香，时长未标明；两口味共用工艺介绍，展示气爆技术专利申请号202310234787.7。","331:3f2b515c:b70ae668":"膨化粮；鲜肉48小时内送达，0–4°C冷链运输、排酸，采用微米乳化及油脂低温冷压处理；品牌称不喷涂油脂、减少外溢，并采用四道制粮工序，未逐项列明。","270:a2e3578e:41c4437a":"资料同时标示>90%、90%和70%，数值存在差异；具体样品与检测方法未标明。","64:95c1cadc:c636d7c0":"93%（资料以金标磷虾口味为基准，未提供本款独立完整报告）","122:e82050f5:17352321":"97.1%（2025-08-08批次华测检测展示；同报告淀粉糊化度91.7%）","128:170a1db6:61d04d2a":">95%（铂金系列共用宣传，依据华测检测；未逐口味提供完整报告）","87:8095f2e1:9d653475":"≥95%（黑金2.0系列共用宣传，未逐口味提供完整报告）","140:a5176cf7:34f9e08b":"92.3%（华测检测片段，方法GB/T 17811-2025；完整报告与样品对应待确认）","130:a658c82:fa022c3e":"95.0%（幼猫款第三方检测展示，方法GB/T 17811-2008；完整报告未收录）","114:6be1a601:6c9dd795":"96.9%（检测展示，方法GB/T 17811-2008；完整报告与样品对应待确认）","108:d6f16419:2d00f9fd":"89.4%（本款资料标示“胃蛋白消化率”，完整方法未提供；不等同活体消化率）","65:59342dca:22f2568e":"93.6%（检测展示，完整报告与样品对应待确认）","88:6906599c:d8fdfd18":"97.2%（两口味共用华测检测引用，具体口味／批次未标明）","118:4c3000c0:f63a18e4":"2023年SC用户调研展示适口性提高约60%、软便率下降50%；为同商品共用调研，非逐口味对照试验。","116:93fc498f:bdb68143":"品牌引用华测45天喂养评价，展示平均体重增加1150g、体重提高39.4‰、FBMI提高37‰、断裂伸长率提高26.22%、弹性伸长率提高14.71%；完整报告未收录，数值与单位沿资料标示。","1:659aa23f:e01a1333":"","51:7829e04c:70bb63e8":"品牌引用内部试验，标示蛋白消化率85%；未提供本款完整喂养报告。","61:5d8f5380:7f42092c":"品牌引用研究，展示14天后粪便排毛量为对照组2倍、便臭物质减少30%；内部试验标示蛋白消化率85%。完整报告未收录。","78:cd773f0c:f8ea8cb8":"品牌引用牛初乳研究，展示抗体水平2倍、肠道菌群稳定性+40%、粪便IgA+48%；内部试验另标整体消化率84%。未提供本款完整报告。","49:aba61d3a:3f4ce93e":"品牌引用益生元／免疫研究及整体消化率84%；本款完整报告未收录。","45:23994a79:f0e8c3f5":"内部试验标示整体消化率85%，并引用益生元／益生菌研究；本款完整报告未收录。","46:23901c32:45856f56":"资料标示整体消化率84%，并引用泌尿生理文献；公开文献不代表本款完成同类试验。","71:998ff774:72e40f8":"LONGEVIS研究引用称与对照相比健康生活时间约延长1年；另标整体消化率84%。适用条件以原研究为准，本款完整报告未收录。","55:1633814b:af69643f":"内部试验标示整体消化率85%，并引用敏感、益生菌及益生元研究；本款完整报告未收录。","318:98c9358a:340f53e":"品牌展示21天饲喂研究，含20只健康猫前后对比及24只猫与市售粮对比。另列两组消化率：蛋白96.92%、脂肪97.99%（6只健康猫食用5天，全收粪法）；蛋白95.91%、脂肪95.30%（方法、口味与批次未标明）。两组不合并，完整报告未收录。","150:12455e64:8a79e1c8":"LA20系列展示5个品种猫连续喂养21天，标示有益菌丰度+17.93%、有害菌丰度−64.44%、大肠杆菌数量−99.26%；样本量、具体款式及完整报告未收录。","133:df13b567:b8122293":"幼猫款展示7日饲喂，宣称“秒换粮”“3天建立黄金便便”，图示第1天90%、第2天95%、第3天起100%；另列营养素表观消化率。样本量、对照设计及完整报告未收录，不能据此建议直接换粮。","121:1d80051e:c2319c02":"烘焙成猫款展示营养素表观消化率：6只健康猫食用5天后，收集5天粪便检测。完整报告未收录，各营养素指标不等于整粮总消化率。","244:887de133:629a5557":"品牌引用中国农科院兰州畜牧与兽药研究所兽药评价中心2025-10-10猫粮评价：60只猫，粪便日均评分2–2.5，称>90%位于其“黄金便”评分区间；另引用蛋白水解物、乳铁蛋白及烘焙粮体外消化率文献。完整报告与方法未收录。","221:ae4b5329:e8f8dfad":"品牌引用与山东省农科院合作的紫金烘焙粮45天研究，展示被毛光泽+23.46%、柔顺度+23.97%、弹性回复率+15.22%、伸长率+15.59%；毛鳞片厚度+63.4%、长度+15.3%、直径+12.82%，并展示采食量对照。完整报告未收录。","111:5b00344a:523bfc6":"品牌称与山东省农科院畜牧兽医研究所联合实测30天：粪便氨态氮77→46mg/g（标示−40%），便便平均评分3.88/5（所示正常区间3.5–4）。样本量、完整方法及报告未收录。","250:9378ca1e:9c4d16e2":"黑金系列引用山东省农科院21天毛发研究，称掉毛量／掉毛率降低、毛发细度降低、柔顺度及亮度L*／黄度b*提升；毛发光泽及皮肤油分仅标为提升趋势。具体受试款式、样本量与完整报告未收录，不延伸至体态管理或老年款。","98:b811d4c6:1375db02":"品牌引用山东省农科院研究，介绍安全性、适口性和美毛测试；研究设计及完整报告未收录。","394:95db86a:9d4605e":"山海系列展示山东省农科院28天试喂，称掉毛减少、毛发光泽／柔顺度及皮肤弹性提升；另列采食选择率100%，免疫试验脚注又写35天。两种周期分别保留，样本量、健康状态与完整报告待确认；胃蛋白酶92.3%另属体外检测。","27:36d0588b:fc7d6237":"未收录喂养研究；现有资料主要为CTI检测展示。","46:d3d6549f:9d1346e3":"品牌引用华中农业大学宠物健康研究院37天真实喂养测试；设计与完整报告未收录。","126:2408d2f2:8a6c9dfe":"品牌引用自有研发中心与浙江省农科院研究：展示257只猫、21天数据，胃蛋白酶消化率≥94.8%、爱吃喜好度95.3%、肠胃适应率98.4%；另有45天掉毛量减少62%的研究，口味归属未标明。完整报告未收录，胃蛋白酶指标仍属体外检测。","114:d5b32deb:e436377":"品牌引用自有研发中心与浙江省农科院研究：展示361只猫、21天数据，胃蛋白酶消化率≥94%、爱吃喜好度95.8%、肠胃适应率98.3%；另有45天掉毛量减少62%的研究。完整报告未收录，胃蛋白酶指标仍属体外检测。","103:1ddfc4e1:5a62bdd":"磷虾油系列介绍16只猫、60天试吃，宣称“高能亮毛”；具体阶段／口味、对照及评价方法未标明。","102:c8e48ee0:540ff944":"益生菌系列介绍16只猫、7天试吃，宣称缓解口臭；具体阶段／口味、对照及评价方法未标明。","67:feee618d:8a8a0d21":"品牌引用SGS检测及GB/T32141-2015，对比同配方是否使用三重锁鲜技术；属于检测展示，完整报告未收录。","396:956e45cb:4829eaa7":"品牌引用华测42天喂养测试：采食率94%、掉毛量−47.6%、毛发感官评分+46.5%、T-AOC+42.9%、SOD+15.1%、MDA−44.4%；毛发生长348.81μm/天，对照列理论值300μm/天。另有第三方新鲜度、脂肪酸及污染物检测展示，与喂养测试分开看；完整设计和报告未收录。","88:2df404ff:797a50f3":"品牌引用山东省农科院对N&D藜麦系列鸭肉配方的泌尿功能与健康研究；完整报告和受试批次对应待确认。","99:3258d2f3:c8d61657":"30天适口性测试宣称98%猫爱吃；正文写101只猫，脚注写101只犬猫，物种口径存在差异，完整方案未提供。","61:8f9cf43a:ff2dff86":"品牌展示4周毛发研究：掉毛−82%、光泽+88%、柔顺度+100%；对象、对照及完整方法未提供。","81:78bfe6c8:aed6a634":"品牌展示20只绝育成年猫、16周研究，按120%维持能量喂养；脂肪沉积对照666.3g、试验62.3g（标示−90.6%）。完整报告未收录，不直接换算日常减重效果。","51:4ae3d01c:cdd5dd0":"品牌展示56天掉毛减少30%；对象、方法、对照及完整报告未收录。","49:ede256d4:60e77558":"鲜蒸系列介绍与中国农业大学合作的真实喂养研究；报告编号20250529-1为系列共用引用，未逐款提供独立报告。","16:92fcfff4:68971b28":"","42:3e10e932:2482ec56":"品牌展示21天免疫／长肉研究及IgA、体重对照；完整研究设计未提供。","50:a87f100:3d9082e4":"品牌展示149只猫喂养资料，宣称21天改善肠道、7天改善口气；完整报告与方法未收录。","19:9a63e3c2:9d1b9076":"","24:d6c0db19:e90d32fd":"","15:5c7e9563:5a03fb87":"未收录喂养研究；消化率检测另列。","15:3183d08f:d874adb3":"未收录喂养研究；消化率引用另列。","17:7735ac06:3502d9f2":"未收录喂养研究；消化率展示另列。","48:b4a12662:a6eadef6":"品牌展示14天长肉、7天饲喂和4天双碗适口性测试；完整报告与研究设计未提供。","72:3d24e00:af9549f4":"品牌展示14天长肉、适口性及7天饲喂测试，另列胃蛋白酶消化率95.1%；完整报告与设计未提供，体外消化率与喂养试验分开看。","59:cb47d46f:7ba4a00b":"品牌展示14天长肉、适口性及7天饲喂测试；完整报告与设计未提供。","66:16514a37:f544f66b":"品牌展示21天／50天被毛评分变化，并介绍EPAX鱼油；完整试验设计未提供。","322:5011387b:c3b03d47":"O90引用山东省农科院28天喂养研究：IgM试验组1.18g/L、对照0.85g/L（标示+38%）；收缩压120.81对141.56mmHg，并展示放线菌、产乙酸菌丰度上升。品牌将血压差解释为“心脏负担−17%”，不能据此直接认定心脏功效；样本量与完整报告未收录。","334:3e87d083:89e014cf":"OXFIT引用南京农业大学56天研究：12只长期超重猫分为试验及对照组，分别喂OXFIT与普通轻体粮。试验组体重5369→4740g（−629g），对照5696→5673g（−23g）；另标胃饥饿素−8.47%，计算基线未标明。完整报告、分组只数及统计结果未提供。","11:425e686a:fd210806":"","302:1fd12537:4bb9e1db":"OK01展示14只幼猫35天喂养：体重+52.9%，球蛋白29.2→33.9（标示+16.0%）、白细胞9.86→5.84（标示−40.8%，两项未列单位）。幼猫自然生长或白细胞下降不能单独证明产品优势或免疫提升；完整对照和报告未收录。胃蛋白消化率89.4%另属体外指标。","48:84360a24:c34dc988":"系列介绍模拟家庭环境的真实动物换粮应激测试；未提供具体方案或结果。","96:dc43a754:5903c430":"品牌研发中心展示768只猫数据：适口性92.5%、便便成型率96.6%，并介绍模拟家庭环境的换粮应激测试；完整方案、对照与报告未收录。","96:7ed0a66c:a84079a0":"品牌展示42天喂养测试：IgG试验组1434.16mg/mL、对照719.16mg/mL，标示+97%；单位沿资料记录，完整方案与报告未收录。","57:27f330f9:89c65165":"品牌展示14天喂养测试，列便便含水量、便臭及丁酸变化；完整设计与报告未收录。","18:9cc2e3b6:19d2ada2":"","384:95e3ea86:8be1c7da":"固毛护肠款引用中宠研究院RN260508F01饲喂测试：28天血液谷氨酰胺+285.7%、便臭评分−9.37%；另标14天粪便含毛比例+78.56%、28天毛发强韧度+62.57%、皮肤弹性+19%。另引原料配方报告及F2025011702R试验，非同一份报告；完整设计未提供，结果不延伸至7+款。","353:46628fd9:2036cc2d":"7+大龄款引用RN250728F01的30天测试：IgA+37.6%、IgG+20.9%、IgM+24.7%，SOD+37.6%、GSH-Px+20%、T-AOC+12.8%，IL-6−23.3%、TNF-α−12.2%。样本量、对照与完整报告未收录；指标变化不等于临床抗衰或治疗炎症。","58:eecea58c:f34a68b8":"品牌展示48天测试：皮肤弹性+7.81%、皮肤含水量+9.63%、毛发弹性回复率+5.03%；试验设计未明确。","32:ff5cac72:de7836d6":"","45:490f1902:a292490e":"品牌展示合作研究的35天测试；完整方案及报告未收录。","41:6b044186:e59caab2":"品牌展示35天喂养测试；完整方案及报告未收录。","14:ee15ea9e:6622da32":"","50:5972eb5d:68d909b9":"品牌展示20只猫喂养测试，称软便率减少77%；另介绍长期喂养研究，完整方案与报告未收录。","49:a7e7e6e2:cbdb0c5e":"品牌引用山东省农科院活体消化试验，标示第4–7天全肠道粗蛋白质消化率均值90.56%；属于短期消化测试。","28:3ef905de:1c93efba":"未收录本款喂养研究；兔肉／鸡肉文献对比属于原料资料。","168:dad1179d:b5491319":"系列展示7只软便猫与6只健康猫、60天测试，含sIgA及粪便成型率对比。另标粗蛋白质表观消化率90.01%、干物质表观消化率80.81%、胃蛋白酶消化率94.5%（GB/T17811-2008）；三种指标分别记录，未提供独立口味完整报告。","161:bf486059:7021ddb5":"系列展示20只猫，预饲4天、正式饲喂41天，粪便评分3.9/5。另标粗蛋白质表观消化率90.01%、干物质表观消化率80.81%、胃蛋白酶消化率94.5%（GB/T17811-2008）；三种指标分别记录，未提供独立口味完整报告。","157:a2abb70b:add50d7f":"品牌展示28天WarmData测试：皮肤含水量+4.99%、弹性23.72→24.67（+4.01%）；毛鳞片9.61→13.36μm（+39.02%）、直径66.46→51.58μm（−22.39%）、断裂指标46.4→55.08（+18.71%）、伸长率+16.61%。样本量、方法及受试口味未明确。","191:5fffb366:186357da":"系列总览标示胃蛋白酶94.8%、蛋白表观消化率89.5%、免疫指标+16.3%；羊奶肉基处理对比另列蛋白表观88.31%→89.54%、胃蛋白酶93.2%→94.5%。30天sIgA测试对象为0.7–1岁猫，奶弗100%→120%、对照100%→101.4%；“增长12倍”与脚注0.97/0.07的计算口径待确认。另标便便评分3.88，均非每款成品保证值。","360:a87ee6ca:ee5bd06":"系列引用犬猫天性营养研究中心测试：10只猫食用烘焙粮1周，蛋白表观消化率91.53%。另展示16组猫30／60天数据，sIgA第0–30天+45.4%、30–60天+18.9%、0–60天+64.3%，以及门水平菌群变化；不等同综合免疫或所有有益菌提升。具体口味、对照及完整报告未收录。","324:3719d18d:86a6fbd1":"原生鲜肉系列与江南大学合作的体外仿生蛋白消化率标示94.54%，不同于胃蛋白酶或活体消化率。另列30天体脂率−0.67%、肌肉量+1.05%、标为“骨骼强度”的指标+2.09%（图轴单位g/cm²）；下巴状态30天评估称90%有清爽表现。24小时静置漏油率约0.42%，对比普通膨化约3.12%。均为系列共用资料，具体口味、样本量、对照及完整报告未收录。","263:ae4571b0:7a8ee044":"美国生产。登记企业CJ FOODS INC，地址121 Main Street, Bern, KS 66408，进口登记号（2022）外饲准字900号；品牌CEO访谈另称实际干粮代工方为Barrett Petfood Innovations（明尼苏达州Little Falls）。登记企业与实际代工方分别列示。","77:78db5f97:a1c5f383":"制造商：成都好主人宠物食品有限公司，属通威集团。委托方名称识别存疑，待包装确认；该资料未单独列明产地。","88:db6d57f2:5b589b6":"","52:3d9173ba:bd20d0be":"制造商：成都好主人宠物食品有限公司（通威集团）。委托方名称识别存疑，生产许可证及地址待包装确认。","118:4c4536a4:ce72fe08":"国产；生产厂家山东汉欧生物科技有限公司，许可证鲁饲证（2023）16015。品牌自有冻干工厂与本款主粮代工方分别列示。","75:4f73e43d:3f1d9b59":"国产；成品生产企业、地址与许可证待包装确认。","69:5a34b60f:89bd50f3":"资料称意大利原装进口，但参数将产地写为“其他”，两处表述存在差异；具体工厂、进口登记及境内责任人待包装确认。","108:1d7fde88:b6c77334":"国产；资料标示许可证鲁饲证（2023）09082，未列生产企业名称，待包装确认。","101:935c2253:e247cdcf":"国产；资料标示许可证鲁饲证（2023）09082，未列生产企业名称，待包装确认。","120:6ecf29d3:6f2c7f6f":"美国；Fromm Family Foods。品牌称家族经营、自有工厂、不代工，列Milwaukee与Columbus生产地点；本款批次工厂及进口登记、境内责任人待包装确认。","132:1bce7cab:5adb15d7":"美国；Fromm Family Foods。品牌称家族经营、自有工厂、不代工，列Milwaukee与Columbus生产地点；本款批次工厂及进口登记、境内责任人待包装确认。","153:d0885268:ae5ed884":"系列资料介绍美国Fromm Family Foods，品牌称家族经营、自有工厂，列Milwaukee与Columbus生产地点；Surf & Turf本款原产地、进口登记与批次标签待确认。","322:43b112e3:6dc38217":"国产；资料标示宣城市福贝宠物食品有限公司，地址安徽省宣城市。许可证栏为“123123123”，不能作为有效许可证编号；完整地址与真实许可证待包装确认。","179:2ccfab5:befbfc29":"国产；资料标示宣城市福贝宠物食品有限公司，地址安徽省宣城市。许可证栏为“123123123”，真实编号待包装确认。","165:831f2407:646418b":"国产；资料标示宣城市福贝宠物食品有限公司，地址安徽省宣城市。许可证栏为“123123123”，真实编号待包装确认。","184:7432b5da:b39641be":"国产；资料标示宣城市福贝宠物食品有限公司，地址安徽省宣城市。许可证栏为“123123123”，真实编号及本款包装对应待确认。","62:c6d5e47c:b5e08068":"资料另列鲜鸡肉、鸡肝及鸡心等原料供应商；成品生产企业与许可证待包装确认。","114:d143c84c:9d6487a8":"老年款成品生产企业、完整地址与许可证待包装确认；原料供应商不作为成品工厂依据。","91:d4625929:e206d79d":"已确认山东汉欧代工；具体企业、地址与许可证以本款包装为准，检测报告中的委托方不直接作为生产厂家。","226:8c96431a:f903633e":"国产，代工生产。生产厂家烟台中宠食品股份有限公司；地址山东省烟台市莱山区霞光路1588号；许可证鲁饲证（2022）06144。","101:94aa7531:7bea03ad":"国产；生产厂家泰安市国泰民安宠物食品有限公司；地址山东省泰安市岱岳区范镇经济产业园；许可证鲁饲证（2023）09083。","69:4427605:eae8a1c1":"国产；生产企业、地址与许可证待包装确认。","170:62b9bdf:32493983":"国产；系列资料标示浙江科盛宠物食品有限公司，具体款式的完整地址、许可证与批次包装待确认。","71:c8ee92af:a27d0a53":"国产；生产企业、地址与许可证待包装确认。","76:67a1b990:84bc769c":"国产；生产企业、地址与许可证待包装确认。","80:b34520ee:489547d2":"国产；系列资料标示浙江科盛宠物食品有限公司，本款地址与许可证待包装确认。","98:9dbb5c3a:8b1ada3e":"品牌介绍福建／漯河／辽宁三厂协同，批次可按生产日期后的FJ／LH／LN代码区分。现有资料混入犬粮标准与规格，具体猫粮生产信息仍以对应包装为准。","67:4ed251ea:62a39c96":"国产；成品生产企业、地址与许可证待包装确认。","67:19523e41:155dc655":"国产；成品生产企业、地址与许可证待包装确认。","67:c2f2e24e:7b27919a":"国产；成品生产企业、地址与许可证待包装确认。","67:b439e25b:2d37f1ef":"品牌资料列鱼油、维生素、酵母、鸡肉及三文鱼供应商，具体见品牌介绍；未逐款标明供应对应。","27:99e83bc5:ac390af1":"原料来源为系列共用信息，本款具体供应商与地址未标明。","277:b94c2cf5:6de31f39":"K系列共用供应表中，与本款已列原料对应的供方：鲜鸡肉—春雪食品集团股份有限公司、山东仙坛食品有限公司、烟台瑞东食品有限公司；全脂绵羊乳粉—上海普洛钦国际贸易有限公司。属于系列候选供应方，未证明本款或批次实际供货。","251:8803964a:d4725ebe":"OK01资料列示：鲜鸡肉及鲜内脏—正大食品；0乳糖牛乳粉—Valio；DHA—Roquette罗盖特；鱼油—挪亚圣诺；绵羊乳粉—上海普洛钦；蛋黄粉—大连绿雪。品牌另介绍婴幼儿食品供应背景；完整法律主体及批次实际供应未确认。","41:63d99a0f:5e3cdc0b":"鲜肉、冻肉及内脏比例按本款配方记录；其他部分为同阶段共用资料。","22:89b8713e:e3e1368a":"","18:a1bbf18:4283f884":"","2:9207e9bf:b901e23b":"","123:1173b35d:24de2a39":"品牌称全网累计热销猫粮2.16亿斤、猫罐头3.88亿罐、服务养宠用户1000万；为品牌累计口径，非本款销量，统计时期未标明。","119:e55bf2a8:ee86a3b4":"品牌称全网累计热销猫粮2.16亿斤、猫罐头3.88亿罐、服务养宠用户1000万；为品牌累计口径，非本款销量，统计时期未标明。","126:16e5d80b:87f9bc67":"品牌称全网累计热销猫粮2.16亿斤、猫罐头3.88亿罐、服务养宠用户1000万；为品牌累计口径，非本款销量，统计时期未标明。","156:85859ee2:31c14f8e":"品牌引用2026-04-13齐鲁公证报告，称累计热销猫粮2.16亿斤、猫罐头3.88亿罐、服务用户1000万；为品牌整体数据，非本款销量。","153:b23f347c:2c99aa28":"品牌称高纯鱼油猫粮全网销量第一，引用艾瑞咨询证明；资料出现2025年1–6月与1–8月两种统计期间，范围待确认。","59:5eb5a6cd:f0c21949":"品牌店铺称累计服务会员300万+，来源为生意参谋销售统计；非本系列或本款销量。","126:d621392:e9b7840e":"","14:2337d262:1c29cdf6":"","29:6b996d5b:977a345f":"","80:662590c7:bf5a4da3":"品牌称2025年1–11月上市11个月销售88万+袋，来源为品牌后台统计；未拆分鸡／鸭口味。","17:d7e297e:b443db2":"","98:22eda3b2:a77ee8a6":"资料展示CTI华测检测片段；样品、批次及日期未明确，关键消化率见对应指标。","40:979787c:50c8c708":"系列列示8项相关研究文献；文献引用不代表本款完成同类喂养试验。","65:a9c776bb:3bf7e157":"品牌展示SGS／华测检测及GB/T31217-2014标准；检测编号与具体报告未完整收录。","81:ef9d842f:4de2a333":"资料展示CTI华测检测，胃蛋白酶消化率96.2%；报告编号、样品及委托方对应待确认。","91:1d242dfb:f4a765bf":"资料展示CTI华测检测，胃蛋白酶消化率93.6%、鲜度检测16.6mg/100g；品牌称与南京农业大学动物医学院团队共研。","72:ba02c6ee:2374842a":"系列介绍批次跟产、原料溯源与第三方检测；未收录鸭肉口味独立检测结果，不引用鸡肉款数值。","74:9870d64b:9e3fec07":"≥95.1%（动物源性成分，品牌配方声称；鲜鸡肉≥86%为另一指标）","38:ab5067f5:356d6ac9":"93.6%（动物性原料，品牌声称；鲜鸡肉88%为投料比例）","74:b86d5fc1:9efc1005":"≥75%（动物性原料；70%含肉量为另一口径）","166:90f4e3e7:280ecc4b":"90%（两口味共用的熟制前投料声称：鲜肌肉70%、带骨肉10%、鲜内脏10%；非成品生食比例）","37:7f6dbdf4:500edd48":"80%（系列共用投料声称）","54:55918ebb:17ef0c7f":"70%（品牌声称，分母与测定方法未标明）","89:cd6b718e:2658bf72":"≥80%（以金标磷虾口味为基准；分母与测定方法未标明）","85:d6f49e4e:7206b9ea":"90%（包装标示，分母与计算基准未标明）","6:7fa469cd:e82faf71":"RC颗粒尺寸","31:c9125b01:c746b99d":"野生捕捞鱼款脂肪标示差异","8:7da492e3:aef035a7":"RB家禽颗粒尺寸","14:7e973acd:e5a2bc1":"储存条件","14:ef6df03d:fb6ebb31":"羊乳灌注与奶球结构","19:9e6f3df2:529a9ce6":"储存条件","20:b26eed16:8dd11f2":"主粮与冻焙生骨肉组成","32:1756b29c:5e12efc0":"干物质基准与灰分差异","13:d343bcfc:c4fe6e18":"包装升级与成长粉","12:818c4056:d49cdf92":"K00颗粒尺寸差异","14:9be8c91b:f82a68ff":"新鲜度与标准展示","29:8159a2bf:f5fcd823":"7+款原料来源范围","10:b13eb18:311e303c":"96项检测","11:87a5ea2c:d8060508":"果蔬与油脂配方介绍","11:c43d11a9:4a69dd05":"鲜鸡肉投料换算","11:61166857:4cdb8d9b":"联合实验室","15:d0c9d061:8734b315":"营养设计理念","15:1a6cd34:ce8bd338":"保存与包装","13:40692e01:32f6883d":"蓝袋汉欧款配方与保证值","61:8f2859d:85b9c769":"主粮颗粒标示7mm，另有7–8mm概述；属于资料示意尺寸。","113:9e07ca68:6795aed4":"选粮对比表粗脂肪≥14%，成分分析保证值表为≥15%；两处粗蛋白均≥35%，未标版本或改版时间。","68:f24d614:73d19d10":"主粮颗粒标示7mm，另有7–8mm概述；冻干块约16mm。","152:fde0d6c8:494660fc":"同商品共用参数标示常温；幼猫款独立包装的详细保存说明未收录。","172:ec88d82e:df0cc62a":"同商品共用参数标示常温；烘焙款独立包装的详细保存说明未收录。","224:797cc3b1:b829826d":"品牌称除原料自带水分外，仅灌注液体羊奶；5%“奶球”为包裹奶壳的球形主粮。“100%鲜肉源”指肉类投料来源，非整粮100%肉；“0肉粉”“0色素”为不额外添加的品牌声称。","205:229b5f86:545ce162":"商品参数标示常温，包装展示拉链密封设计；详细开封保存条款未确认。","154:f70ac6f4:66be0d60":"90%主粮与10%冻焙生骨肉分别列配方；后者自身含鲜鸡肉84%、红薯粉10%、蛋黄粉3%及鸡油。冻焙部分的比例不是整包原料占比。","203:afc037d7:abdaa09b":"成分表明确以干物质计：粗蛋白≥42.6%、粗脂肪≥16.8%、粗纤维≤5%、水分≤10%、钙≥1%、总磷≥0.8%、牛磺酸≥0.3%、水溶性氯化物≥0.3%。粗灰分详情表≤10%，包装图≤9%；本库展示详情表值，差异待对应包装确认。","143:8804faf0:bc762edc":"品牌称K系列仅升级外观、配方与营养不变，过渡期新旧包装随机发货。K00所示500g包装含干粮485g、冻干粉15g；成长粉独立包装标示15g、保质期18个月。","75:7f76520b:8f4b01f7":"选粮表写5mm四叶草颗粒，产品专页另写6mm；两处存在差异，实际以对应包装为准。","155:ba2e94eb:43f0c597":"金盾系列介绍SGS验证、171项综合评级“卓越”，并称营养高于AAFCO标准2–9倍、安全指标满足中欧美日限值、新鲜度四大生物胺“0检出”。属于系列共用宣传，样品与检出限未标明；未检出不等于绝对不含。","265:14e72c17:bd48400b":"7+款资料展示真鲜肉、新西兰羊乳粉、冰岛鱼油及帝斯曼维矿组合，未列具体供应企业。配方含小麦水解蛋白（谷氨酰胺肽≥25%）1000mg/kg、乳清蛋白粉（肽≥25%）1000mg/kg、鲜鸡心2%，未列水解鱼蛋白粉；不沿用固毛护肠款的供方清单。","83:bf44ef1b:b8c4a797":"品牌称96项检测包含入场安全检测50项、营养检测46项；未收录本款每批完整检测报告。","232:37cb4443:1080899f":"品牌介绍6%鲜果蔬、5%原生油脂，强调膳食纤维、β-胡萝卜素与Ω-3／Ω-6，并宣传肠胃、毛发及体态管理。“高蛋白高营养”与麦富迪全价天然猫粮比较；具体原料比例以本款配料表为准。","117:e34cd2b6:70df69e2":"品牌以200g／块换算，称一袋约投入2.4kg鲜鸡肉、相当于至少12块；不表示成品含12块完整鸡胸，也不适用于所有包装规格。","230:4b058c17:7d699a33":"品牌列示霸弗犬猫食谱产业研究院（南京农业大学）、乖宝×华大科技联合实验室、乖宝×聊城大学肠道微生态联合实验室、江南大学—麦富迪犬猫天性营养创新研究院、山东省绿色营养宠物食品工程实验室。属于集团合作背景，非本款分别经五家检测。","141:24ba66d6:7b8ad14a":"品牌以“食鲜是猫咪的天性”介绍鲜肉与消化吸收设计；相关生理数字未独立核实，不作为本款功效依据。","122:34ef8bc2:66e929fe":"商品参数标示常温、保质期18个月。7.2kg大包装内含900g×8个独立内袋，外袋无密封设计；1.5kg与4.5kg为单袋。开封后的具体保存要求未收录。","272:80c3b43c:1590ce50":"页面对马海乐身份列863计划核心科学家、卫仕宠物营养研究院核心科学家、江苏大学食品物理加工研究院院长；四大方向为动物营养、食品工程、细胞分子、代谢研究。PETCC称全球公益性平台，向全球科研人员/生物医药企业免费开放犬猫细胞系，含Nature Nanotechnology在内12篇期刊研究致谢，截止2025年开发16个宠物食品功能检测/评价方法、创建产品质量大规模评价追踪体系。所有为页面科研能力宣传，不当本款成品临床验证。","271:d199699d:9783d321":"023.jpg 原料组成含量递减：鲜鸡肉27%＞鸡肉粉27%＞鸭肉粉12%＞马铃薯淀粉6.6%＝红薯粉6.6%＞鸡油6.2%＞木薯粉5.3%＞三文鱼4.4%＞鱼油0.8%＞蛋粉0.5%＞啤酒酵母粉0.1%，纤维类与矿物类无百分比按原文留白。保证值表原文：粗蛋白质≥40.0%、粗脂肪≥15.0%、粗灰分≤10.0%、粗纤维≤5.00%、水分≤10.0%、钙≥1.00%、总磷≥0.80%、牛磺酸≥0.20%、水溶性氯化物（以Cl⁻计）≥0.30%，表头为「除水分外，以干物质计」。","122:a1fe4674:8adb5f90":"公开测评将兔三鲜鲜兔款代工方指向山东省国宠宠物食品有限责任公司，介绍其2020年成立、年产2万余吨、自动化烘焙生产线及ISO9001等体系；具体生产关系待本款包装确认。","170:e58d549c:23dbaaa8":"公开资料将秒换烘焙款生产方指向泰安泰宠宠物食品有限公司，所列许可证鲁饲证（2020）09031，与商品资料鲁饲证（2023）09082不一致，待本款包装确认。","356:99d60a1d:ac7abdd9":"品牌主文称“280亿+益生菌”，未标明每公斤／每袋等基准；脚注列地衣芽孢杆菌1.4×10^10CFU/kg、植物乳杆菌1.0×10^7CFU/kg，合计约140.1亿CFU/kg，两处口径无法直接对应。另标灭活嗜酸乳杆菌后生元6.0×10^6个/g。","17:451bad56:d9c63a42":"RC对应款，不含RB冻干块。","57:b2106798:87f70f54":"本库按保证值表展示≥15%；实际以对应包装为准。","21:b75fe178:f4358b6c":"仅RB家禽款。","19:a5f1f66b:476d89c7":"卫仕时光幼猫款。","14:772a0a21:ea75574d":"卫仕时光烘焙成猫款。","13:97f5700:5a4c49cc":"山海乳铁羊奶烘焙粮。","15:7162a280:8f0616bc":"星速幼猫鸡肉款。","33:d5ba3c5a:d07943e6":"仅猫大圣兔三鲜鲜兔款。","39:f8dd66dc:185525a0":"仅纯福新升级鸡肉款。","31:fb79adaa:d4da6e7e":"K00／K01／K01 PLUS，非OK01。","5:494b4721:25b1f1c5":"仅K00。","30:eeea982d:71a338c9":"金盾系列共用资料，非逐款送检证明。","65:c4718e5d:96583e39":"仅7+款。","40:4771b1e2:26a3483e":"原生鲜肉鸡肉／鸽肉共用介绍。","30:95d62c9a:9f4db806":"仅原生鲜鸡肉款。","49:9def692a:9841ff46":"品牌／集团资料。","47:ad812c5e:c9799a12":"品牌设计理念。","54:3953dd80:f853297c":"原生鲜肉两口味共用参数。","18:749d8379:d922b88d":"仅O90。","35:c395d347:fd13e59b":"仅OXFIT原料层面研究与模拟，不属于整粮试验。","57:ab7ecc2b:645e7177":"仅固毛护肠款；益生菌数量存在计量口径差异。","333:a4d003d4:9a9f5d90":"品牌介绍低脂低卡、添加L-肉碱400mg/kg；与普通日粮相比脂肪摄入−36%、碳水摄入−54%，淀粉实测13.7%，热量约少600大卡（本品≥3643kcal/kg，对比日粮≥4250kcal/kg）。53%高粗蛋白为2025-12-20批次实测宣传，非保证值；98%优质肉蛋白为页面声称，分母未标明，非98%肉添加量。定位绝育／肥胖成猫体态管理。","128:9133a311:16a96815":"品牌介绍幼猫配方含15%生羊乳、50%鲜肉、90%动物成分，生羊乳液态入料，含乳寡糖MMOs、乳铁蛋白／免疫球蛋白及母乳菌相关配方；100g独立包装。“低敏、易吸收”为品牌声称，以上比例仅适用幼猫款。","12:7a01733a:18e5e53e":"膨化粮","25:ab7d2697:b85f192b":"膨化粮＋冻干生骨肉／冻干鸡肉碎","30:6d58d773:7bd41fcf":"膨化粮＋额外2%冻干鸡肉碎","13:9db20834:ac103f58":"膨化粮","13:697a1c05:83aeb181":"干粮＋冻干（品牌双拼介绍）","23:e4092229:ea837e0d":"烘焙粮","41:ba39751b:e9c262c7":"烘焙粮＋10%冻焙生骨肉","26:8bd6a02:4fb01c8e":"烘焙粮","20:c71da372:a9eb53a6":"膨化粮＋额外2.5%冻干鸡胸肉","13:5ecaaff:525e62b":"烘焙粮，颗粒直径约7mm","694:538bbf45:1ade4871":"粗纤维≤5.0%;水分≤10.0%;粗灰分≤7.5%;牛磺酸≥0.1%;总磷≥0.5%;钙≥0.6%;代谢能 3610 kcal/kg；另有Midwest Laboratories单份样品实测，不能替代标示保证值。","707:a08b790f:3602a8fb":"粗纤维≤5.0%;水分≤10.0%;粗灰分≤7.1%;牛磺酸≥0.11%;总磷≥0.6%;钙≥0.8%;代谢能 3730 kcal/kg；另有Midwest Laboratories单份样品实测，不能替代标示保证值。"};
+function fingerprint(value){const s=String(value??'').trim();let a=2166136261,b=0x9e3779b9;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);a=Math.imul(a^c,16777619);b=Math.imul(b^c,0x85ebca6b);}return s.length+':'+(a>>>0).toString(16)+':'+(b>>>0).toString(16);}
+function resolve(field,raw){const table=field?tables[field]:any;return table?.[fingerprint(raw)];}
+return {resolve,fingerprint};
+});
+
+;
+(function(root,factory){
+  if(typeof module==='object'&&module.exports){
+    const cleaning=require('./cleaning.js'), grouping=require('./group-preview/grouping.js');
+    module.exports=factory(cleaning,grouping,require('./product-copy.js'));
+    module.exports.withoutCopyEdits=()=>factory(cleaning,grouping,null);
+  }
+  else root.PFDSDisplay=factory(root.PFDSCleaning,root.PFDSGroupPreview,root.PFDSProductCopy);
+})(typeof globalThis!=='undefined'?globalThis:this,function(cleaning,grouping,copy){
+  'use strict';
+  // Readable projections only. Exact names, identifiers and source text remain
+  // intact; the unified workbook keeps changed strings in 原文字段备查.
+  const text=v=>String(v??'').trim();
+  const tidy=v=>text(v).replace(/[®™]/g,'').replace(/\bTM\b/g,'').replace(/\s*[|｜]\s*/g,' · ').replace(/\s+/g,' ').trim();
+  const key=v=>tidy(v).replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
+  const empty=v=>!text(v)||/^(无|暂无|待补|待补充|未填写|未记录|DATA_GAP|unknown|—|-)$/i.test(text(v));
+  function publicProse(value){
+    // Remove an internal matching note before splitting the surrounding stage
+    // description, so useful age guidance remains intact and well-formed.
+    const prepared=text(value)
+      .replace(/([（(][^（）()]*?)[;；]\s*适用口味待核[）)]/g,'$1)')
+      .replace(/([。！？])\s*本次[^。；;]*(?:[。！？]|(?=[;；]|$))/g,'$1');
+    return prepared.split(/[;；]+/).map(part=>part.trim()
+      // Remove internal synthesis labels from consumer-facing copy while preserving the actual positioning.
+      .replace(/^背景汇总口径\s*[:：]?\s*/,'')
+      .replace(/^页面定位(?:\/路线)?\s*[:：/／]?\s*/,'')
+      .replace(/(?:品牌)?背景汇总称/g,'品牌介绍称')
+      .replace(/(?:品牌)?背景资料口径/g,'')
+      .replace(/为页面定位/g,'为主打方向')
+      .replace(/[，,]\s*页面定位/g,'，主打')
+      .replace(/[（(][^()（）]*(?:背景汇总|页面定位|页面路线|品牌背景(?:\/页面路线)?|非独立评价|不等同独立评价|品牌层口径|见品牌信息页|见品牌介绍页)[^()（）]*[）)]/g,'')
+      .replace(/[，,；;]\s*(?:具体)?见(?:品牌信息|品牌介绍)页/g,'')
+      .replace(/具体技术适用本款\/系列见品牌信息页[，,]?/g,'')
+      .replace(/见(?:品牌信息|品牌介绍)页/g,'')
+      .replace(/[,，]\s*未列(?:出)?企业名称(?:与|及)地址[。]?$/,'')
+      .replace(/^仅称(?=[“「『])/,'页面提及')
+      .replace(/[\d.]+%仅为页面鲜肉卖点[,，]?不等于总动物性原料比例或动物蛋白占比[。]?/g,'')
+      .replace(/美毛表述为商家声称[,，]?非独立核验功效/g,'美毛为页面宣传')
+      .replace(/[，,]\s*(?:页面|本页|该系列|本系列|商品页)[^，;；]*未见[^，;；]*(?:销量|销售额|排名|市场份额)[^，;；]*/g,'')
+      .replace(/[（(][^()（）]*(?:口径分级|三层口径)[^()（）]*[）)]/g,'')
+      .replace(/,?\s*按三层口径(?:分别)?(?:记|记录|展示)[^,，;；。]*/g,'')).filter(part=>{
+      if(!part)return false;
+      if(/^适用口味待核[）)]?$/.test(part))return false;
+      if(/(?:原图|文字识别错误|文字识别存在差异|\bOCR\b)/i.test(part))return false;
+      if(/(?:旧批次|新批次).*(?:原图|文字识别|表述(?:规范)?优化)|(?:在售页|页面)(?:另)?(?:注明|说明).{0,24}新批次.*(?:表述|规范优化)/.test(part))return false;
+      if(/^(?:未给出|未注明|未标明|未披露|未提供|未列出).*(?:工艺|参数|温度|时长|供应商|原产地|生产厂家|企业名称|地址)/.test(part))return false;
+      if(/(?:工艺|成型(?:参数|方式)?|参数|温度|时长|供应商|原产地|生产厂家|企业名称|地址).{0,12}(?:未给出|未注明|未标明|未披露|未提供|未列出|未见)/.test(part))return false;
+      if(/(?:本款)?按[^，,;；。]{0,32}建行|不另建(?:配方|产品)?行/.test(part))return false;
+      if(/不把(?:kg|千克|投料量)[^；;。]*(?:换算成|回填)|不以(?:kg|千克|投料量)[^；;。]*(?:改写|排序)/i.test(part))return false;
+      if(/(?:与现有资料比对|dashboard\s*现役值|底稿未记|母稿未记)/i.test(part))return false;
+      if(/\bD\d{3}\b/i.test(part)&&/(?:核验|复核|口径|批次|dashboard|历史)/i.test(part))return false;
+      if(/(?:未检索到|未取得公开注册日期|未提供公开注册日期).*(?:召回记录|公开注册日期|集团归属)|(?:召回记录|公开注册日期|集团归属).*(?:未检索到|未取得|未提供)/i.test(part))return false;
+      // Figure names and empty search results are maintenance evidence, not product copy.
+      if(/^对应详情图/.test(part))return false;
+      if(/(?:页面或背景候选|页面\/背景候选|品牌背景候选|页面\/品牌背景候选)/.test(part))return false;
+      if(/^(?:待核|待补|待确认|待复核|本轮|本次|母稿|底稿|完整报告|原始报告|报告原件|研究设计|当前仅保留页面展示|保留页面引用边界)/.test(part))return false;
+      if(/^(?:页面|本页|商品资料|原件|报告原件|完整报告|原始报告).*(?:未见|未披露|未提供|未收录|未取得|未标明|待核|待补|待确认)/.test(part))return false;
+      if(/(?:未见|未提供|未收录|未披露).*(?:销量|销售额|排名|市场份额)|(?:销量|销售额|排名|市场份额).*(?:未见|未提供|未收录|未披露)/.test(part))return false;
+      if(/(?:待背标确认|待包装确认|待标签复核|待核验|待核对|待补充)/.test(part))return false;
+      if(/(?:销量|排名).*(?:未见|未提供|未收录|未披露)/.test(part))return false;
+      // These clauses describe what the collector could not find, rather than
+      // a product fact. The fixed details panel already leaves that field blank.
+      if(/(?:生产厂家(?:名称|地址)?|成品生产(?:企业|方|厂家)).{0,36}(?:见包装|未列|未显示|未披露|未提供|待核|待补|待确认|待复核)/.test(part))return false;
+      if(/(?:页面|本页|本链接(?:页面)?|商品资料|对应本款商品(?:详情图|宣传图)?|详情图|图片).*(?:未列|未见|未显示|未披露|未提供|未收录|未取得|未标明|待核|待补|待确认|待复核).*(?:原料供应商|供应商表|溯源表|原料产地|成品生产企业|生产厂家|原产地|进口手续|中文背标|生产许可证|企业名称|批次标签|地址)/.test(part))return false;
+      if(/^(?:未列|未见|未显示|未披露|未提供|未收录).*(?:企业名称|生产厂家|生产企业|供应商|原产地|进口登记|生产许可证|批次标签|中文背标|地址)/.test(part))return false;
+      if(/^(?:进口登记号|境内责任人|生产批次标签|批次标签|中文背标|进口手续|生产许可证(?:编号)?).*(?:待补|待核|未见|未显示|未提供|未列|待确认|待复核)/.test(part))return false;
+      if(/^(?:独立)?(?:研发|专利)(?:资料|信息|数据|编号)?(?:未见|未列|未显示|未披露|未提供|待补|待核|待确认)/.test(part))return false;
+      if(/^(?:未标明具体工艺|主成型工艺未标明|主粮基底的成型方式未标明|具体(?:加工)?工艺(?:参数)?未收录|未显示完整成品成型流程)/.test(part))return false;
+      return true;
+    }).join('；');
+  }
+  function prose(value){
+    if(empty(value))return '';
+    const reviewed=copy?.resolve(null,value);
+    if(reviewed!==undefined)value=reviewed;
+    if(/^(?:待补|待补充|无|未记录)[（(]/.test(text(value))||/^当前状态:本档案/.test(text(value)))return '';
+    value=publicProse(value);
+    if(!value)return '';
+    return cleaning.consumerText(value)
+      .replace(/(?:本\s*)?SKU/gi,'本款')
+      .replace(/\bOCR\s*不清/g,'文字不清，具体内容待确认')
+      .replace(/[（(](?:页面\/品牌背景候选|页面\/背景候选|品牌背景候选\/页面路线|品牌层口径,?\s*公开资料\s*[ABC]\s*级|页面\/品牌背景候选)[）)]/g,'')
+      .replace(/\s*\(口径分级\s*\[[STCU—]\];[^)]*\)/g,'')
+      .replace(/\s*[（(]\s*口径分级\s*\[[STCU—]\]\s*[;；][^）)]*[）)]/g,'')
+      .replace(/[（(]?\s*口径分级[^）)]*[）)]/g,'')
+      .replace(/三层口径[:：/／][^）)]*[）)]?/g,'')
+      .replace(/\s*\[(?:S|T|C|U|—)\]/g,'')
+      .replace(/(?:母稿|底稿)(?:全肠道)?列留空/g,'该指标暂未收录')
+      .replace(/不升级为独立功效结论/g,'不能据此证明实际喂养效果')
+      .replace(/不增加功能标签(?:或据此认定功效)?/g,'不能据此确认实际功效')
+      .replace(/不据此新增功能分类/g,'')
+      .replace(/以上保留页面声称性质[，,]?/g,'')
+      .replace(/[，,、;；]\s*[。！？!?]/g,'。').replace(/[。]{2,}/g,'。')
+      .replace(/(?:暂)?不外推研发实力/g,'不能据此判断整体研发能力')
+      .replace(/未独立核验批次/g,'具体批次以实际包装为准')
+      .replace(/本轮|本次核验/g,'此次资料更新')
+      .replace(/\bDATA_GAP\b/g,'未收录')
+      .replace(/参数区品名标注/g,'品名标注').replace(/页面 同页未见/g,'未见')
+      .replace(/参数区[「『]/g,'资料标注「')
+      .replace(/本链接页面/g,'商品资料').replace(/成品生产方留空待包装标签核对/g,'成品生产方待包装确认')
+      .replace(/成品生产企业(?:本链接|此商品)未列，?留空待包装标签核对/g,'商品页面未列成品生产企业')
+      .replace(/原始图片中委托方名称OCR存在疑似误识/g,'委托方名称识别存疑，待包装确认')
+      .replace(/\(?页面参数区\)?/g,'')
+      .replace(/参数区原文为|参数区形态为|参数区/g,'标注')
+      .replace(/留空待包装标签核对/g,'待包装确认')
+      .replace(/报告中委托方OCR名称存疑/g,'报告中委托方名称识别存疑')
+      .replace(/⚠分层记录:以上为页面\/进口登记证实证,且为同链接各\s*本款\s*商品级共享值;/g,'登记信息与实际代工信息分别列示：')
+      .replace(/两层分别记录、不合并、不互相覆盖/g,'登记企业与实际代工方属于不同信息口径')
+      .replace(/\bOCR\b/g,'文字识别')
+      .replace(/生产厂家名称」字段为/g,'生产厂家名称」为').replace(/生产厂家字段/g,'生产厂家')
+      .replace(/页面地址字段/g,'资料地址')
+      .replace(/母稿按段并列保存，未按\s*90:10\s*加权折算总占比/g,'各段比例分别列示，不代表整包占比')
+      .replace(/不据此改变功能标签/g,'不据此确认实际功效')
+      .replace(/商品\s*\d{9,}/g,'同商品').replace(/同item/g,'同商品')
+      .replace(/，?不重复数值字段/g,'')
+      .replace(/保存条款留空/g,'具体保存条款未收录')
+      .replace(/专利ZL200810068138\.X已在既有字段，不重复录号。/g,'')
+      .replace(/；不修改现有阶段和功能字段[。]?/g,'')
+      .replace(/；不改本款现有阶段字段[。]?/g,'')
+      .replace(/本行配方/g,'本款配方').replace(/本链接/g,'此商品').replace(/本页/g,'资料中')
+      .replace(/(?:同)?本轮|本批|此次资料更新/g,'现有资料')
+      .replace(/[（(]三层口径[:：][^）)]*[）)]/g,'')
+      .replace(/[;；，,]?\s*与现有资料比对[:：]一致(?:[（(][^）)]*[）)])?/g,'')
+      .replace(/(?:本款)?\s*本款/g,'本款')
+      .replace(/本款表头[:：]以干物质计[,，、]?\s*水分除外/g,'除水分外，其余保证值以干物质计')
+      .replace(/(?:详情图\s*)?\bp\d{3}\b/g,'').replace(/(?:图|选粮图)\d{3}(?:[–-]\d{3})?/g,'')
+      .replace(/(?<!\d)\d{3}(?:[–-]\d{3})?\.(?:jpg|png|webp)/gi,'')
+      .replace(/资料标注「([^」]+)」原文/g,'$1：')
+      .replace(/现有资料未见/g,'未收录').replace(/原件待补|原件未独立核验/g,'完整资料未收录')
+      .replace(/未升级为独立喂养实验|不计为已核实喂养实验/g,'不代表本款完成独立喂养试验')
+      .replace(/不升级为安全结论/g,'不代表全部批次安全')
+      .replace(/为页面表述,具体本款添加以本款配方与营养添加剂为准/g,'具体添加以本款配方及添加剂为准')
+      .replace(/既有文字识别展示/g,'资料展示').replace(/文字识别两版[^。]*以图面为准/g,'文字识别存在差异，待原图确认')
+      .replace(/不填入粗蛋白消化率数值列/g,'不能作为粗蛋白消化率比较')
+      .replace(/页面声称不升级为独立结论[。.]?/g,'')
+      .replace(/不把[^;；。]*数值归入[^;；。]*字段/g,'指标口径需分别看待')
+      .replace(/报告原件\/设计待补/g,'完整报告与设计未收录')
+      .replace(/详情页页面|页面页面/g,'详情页')
+      .replace(/详情图[“"「]?原料溯源[”"」]?表列示\s*[:：]?/g,'页面披露的原料供应方包括：')
+      .replace(/页面注[:：]\s*完整原料溯源信息请咨询客服[。.]?/g,'')
+      .replace(/[;；]\s*[;；]/g,'；').replace(/。\s*[;；]/g,'。')
+      .replace(/[（(]\s*[）)]/g,'').replace(/[;；]\s*$/g,'').trim();
+  }
+  const ratioFields=new Set(['animal_ingredient_ratio_raw','animal_protein_ratio_raw','total_tract_digestibility_raw','pepsin_digestibility_raw']);
+  function fatRange(p){
+    if (p.fat != null) return '';
+    const m=String(p.details?.other_guaranteed_analysis_raw || '').match(/粗脂肪\s*(≥|>)\s*(\d+(?:\.\d+)?)\s*%\s*且\s*(≤|<)\s*(\d+(?:\.\d+)?)\s*%/);
+    return m ? `${m[1]}${m[2]}%且${m[3]}${m[4]}%` : '';
+  }
+  function percentage(p,field,limit=''){
+    const raw=p.details?.[field];
+    if(raw==null||text(raw)==='')return '';
+    const normalized=text(raw).replace(/％/g,'%');
+    const match=normalized.match(/^([≥≤<>＝=]|>=|<=)?\s*(\d+(?:\.\d+)?)\s*(%)?$/);
+    if(!match)return fieldText(p,field); // Narrative, ranges and unspecified units stay qualified.
+    let n=Number(match[2]);
+    const unitKey={animal_ingredient_ratio_raw:'animalIngredientUnit',animal_protein_ratio_raw:'animalProteinUnit'}[field];
+    const unit=unitKey?p.analysisInputs?.[unitKey]:null;
+    if(!match[3]&&ratioFields.has(field)){
+      if(unit==='fraction'&&n>1)return prose(normalized); // An invalid declared fraction is not repaired by guessing.
+      if(unit==='fraction'||(unit!=='percent'&&n<=1))n*=100;
+    }
+    if(n>100)return prose(normalized);
+    const sign=match[1]||limit;
+    return sign+Number(n.toFixed(6))+'%';
+  }
+  function fieldText(p,field){
+    const raw=p.details?.[field],reviewed=copy?.resolve(field,raw);
+    return prose(reviewed===undefined?raw:reviewed);
+  }
+  function stage(p){
+    let v=prose(p.stageRaw||p.details?.life_stage_raw||'');
+    if(!v)return p.stage==='待核验'?'未标明':(p.stage||'未标明');
+    return v.replace(/^成年期/,'成猫').replace(/^老年期/,'老年猫')
+      .replace(/\(/g,'（').replace(/\)/g,'）').replace(/;/g,'；').replace(/,/g,'，')
+      .replace(/6周-12月龄/g,'6周–12月龄');
+  }
+  function flavor(p){
+    let v=tidy(prose(p.flavor));
+    if(!v)return '';
+    if(/由原料识别|非独立口味标签/.test(v))return ''; // Do not invent an official flavor from ingredients.
+    v=v.replace(/[（(](?:具体冻干组分比例未独立列示|页面鱼种标题存在冲突)[）)]/g,'')
+      .replace(/【[^】]+】/g,'').replace(/;英文包装:.*$/i,'').trim();
+    if(key(p.flavor)===key(p.product)){
+      if(p.brand==='聪颖'||/全价成年期鲜蒸猫粮|全价老年期鲜蒸猫粮/.test(v))return '';
+      v=tidy(cleaning.productName(v,p.brand)).replace(/^(?:无谷系列|经典系列|金装系列|无谷|经典)/,'')
+        .replace(/全价(?:全期|全龄)?猫粮|全猫粮|猫粮/g,'').trim();
+    }
+    return v;
+  }
+  // Split only outside parentheses: source notes often contain semicolons.
+  function clauses(v){
+    const parts=[];let depth=0,start=0;
+    for(let i=0;i<v.length;i++){
+      if('（('.includes(v[i]))depth++;
+      if('）)'.includes(v[i]))depth=Math.max(0,depth-1);
+      if(depth===0&&/[;；\n]/.test(v[i])){parts.push(v.slice(start,i));start=i+1;}
+    }
+    parts.push(v.slice(start));return parts.filter(x=>x.trim());
+  }
+  function specification(p){
+    let v=cleaning.consumerText(p.packageSize||p.details?.package_size_raw||'');
+    v=v.replace(/(\d+(?:\.\d+)?)\s*(kg|g|千克|克)\s*[（(]\s*净含量\s*[:：]?\s*\1\s*\2\s*[）)]/gi,'$1$2');
+    const current=v.match(/页面现售\s*([^,，;；]+)[,，][^;；]*为历史规格/);
+    if(current)v='现售 '+current[1];
+    v=v.replace(/([;；])价格快照[^()（）]*?(?=[）)]|$)/g,'')
+      .replace(/[（(](?:用户)?价格快照(?:规格)?[）)]/g,'（仅历史报价规格）');
+    v=clauses(v).filter(x=>!/用户价格快照|价格快照|历史报价/.test(x)).join('；');
+    if(!v)return '';
+    v=v.replace(/;旧链接\s*\d+[\s\S]*$/,'')
+      .replace(/本链接\s*[（(]\d+[）)]在售\s*\d+\s*档[:：]/g,'在售规格：')
+      .replace(/页面价格选中[\s\S]*加赠[^)）]*[)）]/g,'另有含赠品组合装')
+      .replace(/用户价格快照规格|用户价格快照|价格快照/g,'历史报价规格')
+      .replace(/页面价格为/g,'组合装：')
+      .replace(/(?:参数区|资料标注)[「『]净含量[」』]原文[;；]?/g,'')
+      .replace(/[（(]本页[「『]净含量[^()（）]*[）)]/g,'')
+      .replace(/[（(]页面主力(?:规格|尝鲜)[）)]/g,'')
+      .replace(/\d+(?:\.\d+)?kg 与 [^;；)）]*同重[,，]\s*/g,'')
+      .replace(/页面未说明是否为组合装/g,'组合结构未标明')
+      .replace(/图片写100×15[;；]?/g,'')
+      .replace(/页面另宣传/g,'').replace(/本链接实测[,，]?/g,'')
+      .replace(/本链接不含成猫款/g,'此商品不含成猫款')
+      .replace(/电商规格未核/g,'在售规格待确认')
+      .replace(/页面主图|页面参数/g,'')
+      .replace(/另页面列|页面另见|页面另示|页面另有|页面另见/g,'另有')
+      .replace(/页面标注[;；]?/g,'').replace(/包装图疑似/g,'标注存疑')
+      .replace(/独立规格待核对/g,'规格待确认')
+      .replace(/产品信息页另列/g,'另有').replace(/本链接未在售/g,'当前未售')
+      .replace(/系列图另列/g,'另有系列规格')
+      .replace(/部分包装图另见/g,'部分包装另列')
+      .replace(/当前中国页面实际在售规格对应待核对/g,'国内在售规格待确认')
+      .replace(/页面现售/g,'现售').replace(/页面仅组合装/g,'仅组合装')
+      .replace(/页面另售|页面另列|页面组合规格/g,'另有')
+      .replace(/到手(?=\d)/g,'').replace(/产品卡|电商(?=\d)/g,'');
+    v=clauses(v).filter(part=>!/(?:商品级共享|非逐款规格)/.test(part)).join('；');
+    return v.replace(/[（(](?:销售名|页面产品名称|页面标题)[^()（）]*[）)]/g,'')
+      .replace(/[（(]\s*[）)]/g,'').replace(/\s*\/\s*(?=\d)/g,'、')
+      .replace(/\*/g,'×').replace(/;/g,'；').replace(/\(；/g,'(')
+      .replace(/【单包装】/g,'（单袋）').replace(/【(\d+)包装】/g,'（$1袋）')
+      .replace(/【囤货(\d+)包装】/g,'（$1袋）').replace(/【大袋单包装】/g,'（大袋）')
+      .replace(/【多猫推荐大袋(\d+)包装】/g,'（大袋×$1）').trim();
+  }
+  function shelfLife(p){
+    return prose(p.details?.shelf_life_raw||'')
+      .replace(/[（(][^()（）]*(?:\d+\.jpg|参数区|「保质期」原文|截屏当日状态)[^()（）]*[）)]/g,'')
+      .replace(/时长未显示[（(]页面效期[^()（）]+[）)]/g,'未标明')
+      .replace(/页面说明[:：]/g,'').replace(/;/g,'；').trim();
+  }
+  function pagePrice(p){
+    const raw=prose(p.pagePriceRaw??p.details?.page_price_raw??'');
+    if(/非当前售价|历史报价|价格快照/.test(raw))return '';
+    return raw
+      .replace(/原图标/g,'活动日期：').replace(/用户价格快照|页面价格选中/g,'历史报价')
+      .replace(/;/g,'；').trim();
+  }
+  function form(p){
+    const original=p.formatRaw||p.details?.format_raw;
+    const reviewed=copy?.resolve('format_raw',original);
+    if(reviewed!==undefined)return prose(reviewed);
+    const raw=prose(original);
+    if(!raw)return '';
+    if(p.skuId==='pub_b28c814eb89a4de60658'&&p.process==='膨化')return '膨化粮';
+    if(/待核验|未明示具体|成型工艺未注明|未注明.*工艺|Wenger直灌/.test(raw))return /冻干/.test(raw)?'干粮＋冻干':'干粮（主工艺未标明）';
+    let v=raw.replace(/膨化干粮/g,'膨化粮').replace(/\+/g,'＋');
+    // Keep the original qualifiers in the detail original/backup, never infer a process.
+    v=v.replace(/[（(](?:本款无冻干段|本款无冻干碎段|本款含两段冻干)[）)]/g,'');
+    return v;
+  }
+  function productName(p){
+    let v=tidy(cleaning.productName(p.product,p.brand)).replace(/幼猫猫粮/g,'幼猫粮');
+    if((p.brand||'').includes('渴望'))v=v.replace(/原始猎食渴望/,'原始猎食');
+    v=v.replace(/^猫粮 · /,'').replace(/\s*[·]+\s*/g,' · ').trim();
+    const family=tidy(grouping.series({...p,presentation:undefined}));
+    const familyStem=family.replace(/系列$/,'');
+    if(familyStem.length>=3&&v.startsWith(familyStem)){
+      const rest=v.slice(familyStem.length).replace(/^系列/,'').replace(/^[\s·]+/,'');
+      if(rest)v=rest;
+    }
+    return v||tidy(p.product);
+  }
+  function project(products){
+    const raw=products.map(p=>{const q={...p};delete q.presentation;return q;});
+    const prepared=raw.map(p=>({...p,flavor:flavor(p)}));
+    const grouped=grouping.create(prepared),result={};
+    for(const p of prepared){
+      let series=tidy(grouping.series(p));
+      let label=tidy(grouped.label(p));
+      label=label.replace(/幼猫猫粮/g,'幼猫粮').replace(/【[^】]+】/g,'');
+      // The long name remains available in the original record, not repeated in every row.
+      if(p.brand.includes('喵梵思'))label=(flavor(p)||productName(p)).replace(/^(?:白袋子|蓝袋子|红袋子)/,'').trim();
+      if(p.brand.includes('顽皮')&&series.startsWith('小金盾')){
+        label=(flavor(p)||productName(p)).replace(/^专研/,'');
+        if(!label.includes(p.process)&&['膨化','烘焙','酥化'].includes(p.process))label=p.process+' · '+label;
+      }
+      let title=label;
+      if(series!=='未明确系列'&&key(series)&&!key(label).includes(key(series)))title=series+' · '+label;
+      const fields={series_name:series,product_name:productName(p),flavor:flavor(p),
+        life_stage_raw:stage(p),package_size_raw:specification(p),format_raw:form(p),shelf_life_raw:shelfLife(p),page_price_raw:pagePrice(p)};
+      for(const name of ['other_guaranteed_analysis_raw','process_claim_raw','marketing_claims_raw','traceability_raw',
+          'factory_import_raw','brand_positioning_raw','market_position_raw','rd_capability_raw','brand_endorsement_raw','feeding_study_raw'])
+        if(typeof p.details?.[name]==='string')fields[name]=fieldText(p,name);
+      for(const field of ['protein_raw','fat_raw',...ratioFields])fields[field]=percentage(p,field);
+      result[p.skuId]={series,label,title,stage:stage(p),specification:specification(p),fields};
+    }
+    // No two distinct records may become indistinguishable after shortening.
+    const seen=new Map();
+    for(const p of prepared){const d=result[p.skuId],k=JSON.stringify([p.brand,d.title,d.stage,p.process]);
+      if(!seen.has(k))seen.set(k,[]);seen.get(k).push(p);}
+    for(const same of seen.values())if(same.length>1)for(const p of same){
+      const d=result[p.skuId];d.label=productName(p)+(flavor(p)&&!productName(p).includes(flavor(p))?' · '+flavor(p):'');
+      d.title=(key(d.label).includes(key(d.series))?'':d.series+' · ')+d.label;
+    }
+    return result;
+  }
+  function prepare(products){const projected=project(products);for(const p of products)p.presentation=projected[p.skuId];return projected;}
+  const get=p=>p.presentation||project([p])[p.skuId];
+  const title=p=>get(p).title;
+  const label=p=>get(p).label;
+  const series=p=>get(p).series;
+  return {prose,empty,percentage,fatRange,fieldText,stage,flavor,specification,shelfLife,pagePrice,form,productName,project,prepare,title,label,series};
 });
 
 ;
@@ -1628,7 +2617,9 @@
     const m = sorting.metric(p,key);
     if (m.value === null) return '';
     // Keep guarantee signs, units and basis with the visible value; no internal IDs/configuration columns.
-    return [sorting.display(m),m.basis].filter(Boolean).join(' · ');
+    const limit = sorting.ratioLimit(p,key);
+    const shown = (m.comparator ? '' : limit) + sorting.display(m);
+    return [shown, sorting.ratioSource?.(p,key), m.basis].filter(Boolean).join(' · ');
   }
   function project(products,state,filters={}) {
     const columns = [...new Set(['brand','product','core',...tableView.effective(state,filters),'productionMode','factory'])];
@@ -1645,9 +2636,9 @@
 
 ;
 (function(root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.PetFoodWorkspaces = factory();
-})(typeof globalThis !== 'undefined' ? globalThis : this, function() {
+  if (typeof module === 'object' && module.exports) module.exports = factory(() => require('./sorting.js'));
+  else root.PetFoodWorkspaces = factory(() => root.PetFoodSorting);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function(getSorting) {
   'use strict';
   const areas = ['library', 'analysis', 'intel', 'manage'];
   const modes = ['nutrition', 'price', 'compare', 'score'];
@@ -1661,22 +2652,25 @@
   }
   function canCompare(count) { return Number.isInteger(count) && count >= 2 && count <= 6; }
   const groups = [
-    {title:'产品与适用阶段', fields:[['系列','series'],['口味','flavor'],['阶段','stage'],['工艺','process'],['进口属性','importStatus']]},
+    {title:'产品与适用阶段', fields:[['系列','series'],['配方／款式','flavor'],['阶段','stage'],['工艺','process'],['进口属性','importStatus']]},
     {title:'保证值原文与口径', fields:[['粗蛋白原文','details.protein_raw'],['粗脂肪原文','details.fat_raw'],['其他保证值原文','details.other_guaranteed_analysis_raw']]},
     {title:'配方与含量口径', fields:[['配料原文','details.ingredients_raw'],['营养添加剂原文','details.additives_raw'],['动物性原料原文','details.animal_ingredient_ratio_raw'],['动物性蛋白原文','details.animal_protein_ratio_raw']]},
     {title:'包装与参考价格来源', fields:[['包装规格原文','packageSize'],['页面价格原文（元）','pagePriceRaw'],['元/斤原文','details.price_per_jin_raw'],['价格与规格口径','priceBasis.label'],['绑定包装','activeQuote.package'],['单包装净重 g','activeQuote.grams'],['购买数量','activeQuote.quantity'],['实付总价 元','activeQuote.total'],['报价日期','activeQuote.date'],['渠道','activeQuote.channel'],['优惠条件','activeQuote.conditions'],['报价来源','activeQuote.sourceText']]},
     {title:'功能与喂养研究', fields:[['研究/实验原文','details.feeding_study_raw'],['页面声称（非功效结论）','details.marketing_claims_raw']]},
-    {title:'品牌与生产信息', fields:[['核心产品','details.core_product_raw'],['生产方式','details.production_mode_raw'],['工厂名称','details.factory_name_raw'],['工厂/进口原文','details.factory_import_raw'],['原料溯源','details.traceability_raw'],['来源工作簿','source.file']]}
+    {title:'品牌与生产信息', fields:[['核心口味','details.core_product_raw'],['生产方式','details.production_mode_raw'],['工厂名称','details.factory_name_raw'],['工厂/进口原文','details.factory_import_raw'],['原料溯源','details.traceability_raw'],['来源工作簿','source.file']]}
   ];
   function value(product, path) { return path.split('.').reduce((v,k)=>v?.[k],product) ?? null; }
   function displayValue(product, path) {
+    if(product.presentation){const p=product.presentation;if(path==='series')return p.series;if(path==='flavor')return p.fields.flavor;if(path==='stage')return p.stage;if(path==='packageSize')return p.specification;if(path==='pagePriceRaw')return p.fields.page_price_raw;if(path.startsWith('details.')&&Object.hasOwn(p.fields,path.slice(8))){const field=path.slice(8),metric={animal_ingredient_ratio_raw:'animalIngredient',animal_protein_ratio_raw:'animalProtein'}[field],shown=p.fields[field],limit=metric?(getSorting()?.ratioLimit(product,metric)||''):'';return limit&&/^\d+(?:\.\d+)?%$/.test(shown)?limit+shown:shown;}}
     const raw = value(product, path);
     if (raw == null || String(raw).trim() === '') return raw;
     const key = path.replace(/^details\./, '');
     const ratios = ['animal_ingredient_ratio_raw','animal_protein_ratio_raw','total_tract_digestibility_raw','pepsin_digestibility_raw'];
     if (ratios.includes(key) && /^\d+(?:\.\d+)?$/.test(String(raw).trim())) {
       const n = Number(raw);
-      if (n >= 0 && n <= 100) return Number((n <= 1 ? n * 100 : n).toFixed(6)) + '%';
+      const metricKey = {animal_ingredient_ratio_raw:'animalIngredient',animal_protein_ratio_raw:'animalProtein'}[key];
+      const limit = metricKey ? (getSorting()?.ratioLimit(product,metricKey) || '') : '';
+      if (n >= 0 && n <= 100) return limit + Number((n <= 1 ? n * 100 : n).toFixed(6)) + '%';
     }
     if (['protein_raw','fat_raw'].includes(key) && /^(?:[≥≤<>]=?\s*)?\d+(?:\.\d+)?$/.test(String(raw).trim()))
       return String(raw).trim() + '%';
@@ -1695,18 +2689,17 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const LEVEL_STYLE = { S: 'level-s', T: 'level-t', C: 'level-c', U: 'level-u' };
-  const LEVEL_NAMES = { S: '官网/官方', T: '权威媒体', C: '一般来源', U: '未证实' };
 
   function escapeHtml(text) {
     return String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
   function normalizeName(name) {
-    return String(name || '').replace(/[（(]待背标确认[)）]\s*$/, '').trim();
+    const value = String(name || '').replace(/[（(]待背标确认[)）]\s*$/, '').trim();
+    // Explicit aliases for the same legal entity; do not strip arbitrary
+    // parenthetical factory locations or group labels from other names.
+    return value === '山东东赐食品有限公司' ? '山东东赐食品有限公司(帅克集团)' : value;
   }
-  function levelChip(level) {
-    return `<span class="intel-chip ${LEVEL_STYLE[level] || 'level-u'}" title="来源分级 ${level}：${LEVEL_NAMES[level] || '未证实'}">[${level || 'U'}] ${LEVEL_NAMES[level] || '未证实'}</span>`;
-  }
+  function levelChip() { return ''; }
   // 短口径：表格列/芯片用；完整口径留在 title 与详情。
   function shortFounded(text) {
     const t = String(text || '');
@@ -1720,6 +2713,30 @@
     const values = [...t.matchAll(/(\d+(?:\.\d+)?)\s*(万吨|吨)/g)];
     if (values.length !== 1) return t ? '见详情' : '—';
     return Number(values[0][1]) > 0 ? values[0][1] + ' ' + values[0][2] : '见详情';
+  }
+  function backgroundNote(factory) {
+    const raw = String(factory.background?.note || '');
+    if (/两个独立法人/.test(raw) && /中誉动物营养科技/.test(raw) && /中誉宠物食品/.test(raw)) {
+      return '中誉动物营养科技（漯河）有限公司与中誉宠物食品（漯河）有限公司为两个独立法人；集团产能与具体厂区数据分开理解。';
+    }
+    return publicText(raw);
+  }
+  function publicText(value) {
+    const prose = globalThis.PFDSDisplay?.prose || (v => String(v || ''));
+    return String(prose(value) || '')
+      .replace(/\s*\[(?:S|T|C|U)(?:\/[STCU])?(?:\s+[^\]]*)?\]/g, '')
+      .replace(/集团口径多版本并列[:：]/g, '公开报道中的数据口径不同：')
+      .replace(/帅克集团起源\s*2008\/2012[，,]\s*多口径分层/g, '不同资料对帅克集团起源年份记载为2008年或2012年')
+      .replace(/爱企查口径/g, '公开资料另列')
+      .replace(/——设计\/实际口径差异[，,;；]?\s*/g, '（设计与实际产量口径不同） ')
+      .replace(/经营规模（原文）[:：]/g, '经营规模：')
+      .replace(/未独立核验/g, '尚无独立来源印证')
+      .replace(/冲突记录/g, '')
+      .replace(/\s+/g, ' ').trim();
+  }
+  function relationshipSummary(value) {
+    const match = String(value || '').match(/服务\s*(\d+)\s*\+\s*品牌/);
+    return match ? `公开报道提及集团服务 ${match[1]}+ 个品牌。` : '';
   }
 
   // D101：工厂列表按「集团 → 厂区」聚合排序（Charles：几个中宠都没放在一起）。
@@ -1742,11 +2759,16 @@
   }
 
   // data=dashboard.json（products/brandFacts），factoryData=工厂背景数据集投影。
-  // 返回 profiles（32 实体，含现役 live 引用统计 + 集团归集键）与两个关联索引。
+  // 返回可展示实体（含现役引用统计 + 集团归集键）与两个关联索引。
   function collect(data, factoryData) {
     const products = data?.products || [];
     const factories = factoryData?.factories || [];
-    const profiles = factories.map(f => {
+    const profiles = factories.filter(f => {
+      const key = normalizeName(f.factoryName);
+      const referenced = products.some(p => normalizeName(p.factoryName) === key);
+      const archivedFalseEntity = /不作为独立(?:工厂)?实体|原名称误记/.test(`${f.background?.value || ''} ${f.background?.note || ''}`);
+      return referenced || !archivedFalseEntity;
+    }).map(f => {
       const key = normalizeName(f.factoryName);
       const live = products.filter(p => normalizeName(p.factoryName) === key);
       const byBrand = new Map();
@@ -1754,11 +2776,27 @@
         if (!byBrand.has(p.brandId)) byBrand.set(p.brandId, { brandId: p.brandId, brand: p.brand, skuCount: 0 });
         byBrand.get(p.brandId).skuCount += 1;
       }
+      // D120：产品对应落到 SKU 级。此前只有「品牌 + 款数」，看不到具体是哪几款粮，
+      // 无法回答「这家工厂到底生产什么」。清单从 dashboard 现算，不写进数据集快照，
+      // 因此产品库改一条，工厂情报页跟着变，不存在「数据集里 5 款、母稿已 6 款」的脱节。
+      const liveProducts = live.map(p => ({
+        brandId: p.brandId,
+        brand: p.brand,
+        series: p.series || '',
+        product: p.presentation?.title || p.product || '', presentation:p.presentation,
+        flavor: p.presentation?.label || p.flavor || '',
+        packageSize: p.presentation?.specification || p.packageSize || '',
+        productionMode: p.productionMode || '',
+      })).sort((a, b) =>
+        String(a.brand).localeCompare(String(b.brand), 'zh-Hans-CN') ||
+        String(a.series).localeCompare(String(b.series), 'zh-Hans-CN') ||
+        String(a.flavor).localeCompare(String(b.flavor), 'zh-Hans-CN'));
       return {
         ...f,
         group: groupOf(f),
         liveSkuCount: live.length,
         liveBrands: [...byBrand.values()].sort((a, b) => b.skuCount - a.skuCount || a.brand.localeCompare(b.brand, 'zh-Hans-CN')),
+        liveProducts,
       };
     });
     // 集团维度汇总：集团合计现役 SKU 决定集团之间的先后，集团内再按厂区现役 SKU 降序。
@@ -1809,72 +2847,114 @@
   // D105：有 url 的来源渲染为可点击外链（target=_blank + rel=noopener），
   // 这样补录的链接在页面上真正可复核；无 url 的保持纯文本，不伪造链接。
   function sourceList(sources) {
-    if (!sources || !sources.length) return '<p class="theme-note">未记录来源</p>';
+    if (!sources || !sources.length) return '';
     const items = sources.map(s => {
       const label = String(s.name ?? '').trim() || String(s.note ?? '').trim().split(/[。；;]/)[0] || '';
       const raw = label || '来源名称未记录';
       const href = String(s.url ?? '').trim();
+      const note = /(?:D\d{3}.*(?:核验|复核|批次|口径)|dashboard\s*现役值|与现有资料比对|未定位到|未检索到)/i.test(s.note || '') ? '' : s.note;
       // 只接受 http/https，避免 javascript: 之类被注入 href。
       const safe = /^https?:\/\//i.test(href) ? href : '';
       const text = label ? escapeHtml(label) : `<span class="theme-note">${escapeHtml(raw)}</span>`;
       const body = safe
         ? `<a class="intel-source-link" href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer" title="在新标签页打开来源原文">${text}</a>`
         : text;
-      return `<li>${body} ${levelChip(s.level)}</li>`;
+      return `<li>${body} ${levelChip(s.level, s.url)}${note ? `<p>${escapeHtml(note)}</p>` : ''}</li>`;
     });
     return `<ul class="intel-sources">${items.join('')}</ul>`;
   }
 
+  // D120：工厂详情里的「在产产品」清单——把产品库现役 SKU 按品牌分组列出。
+  // 0 款时整块不渲染（SC 这类前瞻建档实体由「本库关联品牌」区的说明承担，不额外制造空表）。
+  function productBlock(f) {
+    const list = f.liveProducts || [];
+    if (!list.length) return '';
+    const groups = new Map();
+    for (const p of list) {
+      const key = p.brand || '（品牌未记录）';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(p);
+    }
+    const inner = [...groups].map(([brand, arr]) => {
+      const first = arr[0];
+      const brandBtn = first.brandId
+        ? `<button type="button" class="text-button intel-link" data-intel-brand="${escapeHtml(first.brandId)}">${escapeHtml(brand)}</button>`
+        : escapeHtml(brand);
+      const rows = arr.map(p => {
+        // product 字段是「品牌|系列(口味)」的拼接串，与 series/flavor 并列显示会重复，故不取
+        const tail = p.presentation ? '' : (p.flavor || '');
+        const name = p.presentation?.title || p.product || p.series || '系列未标明';
+        const size = p.packageSize ? ` <small>${escapeHtml(p.packageSize)}</small>` : '';
+        return `<li>${escapeHtml(name)}${tail ? `：${escapeHtml(tail)}` : ''}${size}</li>`;
+      }).join('');
+      return `<details class="intel-product-group"><summary>${brandBtn} <small>${arr.length} 款</small></summary><ul class="intel-products">${rows}</ul></details>`;
+    }).join('');
+    return `<section class="intel-block intel-block-wide">
+      <h3>关联产品（${list.length} 款 · 按品牌）</h3>
+      ${inner}
+    </section>`;
+  }
+
   function detailPanel(f, options = {}) {
-    const typeCls = f.type === '代工' ? 'factory-type-oem' : 'factory-type-own';
+    const rawBackgroundNote = f.background?.note || '';
+    const rawRelationship = f.relationship || '';
+    const prose=publicText;
+    f={...f,background:{...f.background,value:prose(f.background?.value),note:prose(f.background?.note)},
+      founded:{...f.founded,value:prose(f.founded?.value),note:prose(f.founded?.note)},
+      scale:{...f.scale,capacity:prose(f.scale?.capacity),location:prose(f.scale?.location),
+        employees:prose(f.scale?.employees),revenue:prose(f.scale?.revenue)},
+      certifications:(f.certifications||[]).map(prose).filter(Boolean),relationship:prose(f.relationship)};
+    if(f.founded.value&&!/未收录|未取得/.test(f.founded.value)&&/未检索到|留空不猜/.test(f.founded.note))f.founded.note='';
+    f.background.note = backgroundNote({...f,background:{...f.background,note:rawBackgroundNote}});
+    if (/工商登记日期未取得|待补|待核/.test(f.founded.note || '')) f.founded.note = '';
+    const foundedLabel = /落户|入驻园区/.test(f.founded.value || '') ? '园区入驻时间' : '成立时间';
+    const relationSummary = relationshipSummary(rawRelationship);
+    const updates = (f.latestUpdate?.items || []).map(item => prose(String(item || '').trim())).filter(Boolean)
+      .filter(item => item && !/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(item)
+        && !/未检索到.*(?:公开记录|行政处罚|召回记录)/.test(item)
+        && !/\bD\d{3}\b/i.test(item));
+
+    const typeCls = f.type === '代工' ? 'factory-type-oem' : f.type === '自有' ? 'factory-type-own' : 'factory-type-neutral';
+    const groupLabel = prose(f.background?.parentGroup || '').replace(/[（(][^()（）]*(?:集团口径|页面登记名)[^()（）]*[）)]/g,'').trim();
+    const claim = prose(f.claim || '');
     const brandLinks = (f.liveBrands || []).map(b =>
-      `<button type="button" class="text-button intel-link" data-intel-brand="${escapeHtml(b.brandId)}">${escapeHtml(b.brand)} <small>${b.skuCount} 款</small></button>`).join('') || '<span class="theme-note">现役看板无引用（可能为历史/误记留痕实体）</span>';
+      `<button type="button" class="text-button intel-link" data-intel-brand="${escapeHtml(b.brandId)}">${escapeHtml(b.brand)} <small>${b.skuCount} 款</small></button>`).join('');
     const conflicts = (options.conflicts || []).filter(c => String(c.item || '').includes(f.factoryName));
     return `<div class="intel-detail">
       <div class="intel-profile-head">
-        <h2>${escapeHtml(f.factoryName)} <span class="intel-sku-count"><span class="factory-type ${typeCls}">${escapeHtml(f.type)}</span> 本库收录 ${f.liveSkuCount} 款产品</span></h2>
-        <p class="intel-tagline">${escapeHtml(f.background?.parentGroup || '母公司背景未记录')}</p>
+        <h2>${escapeHtml(f.factoryName)} <span class="intel-sku-count"><span class="factory-type ${typeCls}">${escapeHtml(f.type)}</span> 关联 ${f.liveSkuCount} 款产品</span></h2>
+        ${groupLabel ? `<p class="intel-tagline">${escapeHtml(groupLabel)}</p>` : ''}
       </div>
       <div class="intel-profile-grid">
         ${f.background?.value ? `<section class="intel-block intel-block-wide"><h3>企业背景</h3><p class="intel-value">${escapeHtml(f.background.value)}</p>${f.background.note ? `<p class="theme-note">${escapeHtml(f.background.note)}</p>` : ''}</section>` : ''}
         <section class="intel-block intel-block-hero">
-          <h3>成立时间</h3>
-          <p class="intel-value">${escapeHtml(f.founded?.value || 'DATA_GAP')} ${levelChip(f.founded?.level)}</p>
+          <h3>${foundedLabel}</h3>
+          <p class="intel-value">${escapeHtml(f.founded?.value || '暂无资料')} ${levelChip(f.founded?.level)}</p>
           ${f.founded?.note ? `<p class="theme-note">${escapeHtml(f.founded.note)}</p>` : ''}
         </section>
         <section class="intel-block">
           <h3>规模产能</h3>
-          <p class="intel-value">${escapeHtml(f.scale?.capacity || 'DATA_GAP')}</p>
+          <p class="intel-value">${escapeHtml(f.scale?.capacity || '暂无资料')}</p>
           ${f.scale?.location ? `<p class="theme-note">所在地：${escapeHtml(f.scale.location)}</p>` : ''}
           ${f.scale?.employees ? `<p class="theme-note">员工规模：${escapeHtml(f.scale.employees)}</p>` : ''}
-          ${f.scale?.revenue ? `<p class="theme-note">经营规模（原文）：${escapeHtml(f.scale.revenue)}</p>` : ''}
+          ${f.scale?.revenue ? `<p class="theme-note">经营规模：${escapeHtml(f.scale.revenue)}</p>` : ''}
         </section>
         <section class="intel-block">
           <h3>资质认证</h3>
-          <p class="intel-value">${(f.certifications || []).length ? f.certifications.map(escapeHtml).join(' · ') : 'DATA_GAP'}</p>
+          <p class="intel-value">${(f.certifications || []).length ? f.certifications.map(escapeHtml).join(' · ') : '暂无公开资料'}</p>
         </section>
-        <section class="intel-block">
-          <h3>供应关系</h3>
-          <p class="intel-value">${escapeHtml(f.relationship || 'DATA_GAP')}</p>
-        </section>
-        <section class="intel-block">
-          <h3>宣传口径与数据比对</h3>
-          <p class="intel-value">${escapeHtml(f.claim || '无特殊宣传口径记录')}</p>
-          <p class="theme-note">历史核对记录（其中款数为当时快照，当前数量见本库关联品牌）：${escapeHtml(String(f.dataComparison?.existing || f.factoryName).replace(/dashboard 现役值/g, '当时收录值'))}；判定：${escapeHtml(f.dataComparison?.verdict || '—')}${f.dataComparison?.note ? `——${escapeHtml(f.dataComparison.note)}` : ''}</p>
-        </section>
-        <section class="intel-block intel-block-wide">
-          <h3>本库关联品牌</h3>
-          <p class="intel-links">${brandLinks}</p>
-          <p class="theme-note">按已收录产品的工厂信息关联；自有或代工以具体产品与品牌的关系为准。</p>
-        </section>
+        ${relationSummary ? `<section class="intel-block"><h3>集团服务品牌</h3><p class="intel-value">${escapeHtml(relationSummary)}</p></section>` : ''}
+        ${claim ? `<section class="intel-block intel-block-wide"><h3>补充说明</h3><p class="intel-value">${escapeHtml(claim)}</p></section>` : ''}
+        ${brandLinks ? `<section class="intel-block intel-block-wide"><h3>关联品牌</h3><p class="intel-links">${brandLinks}</p><p class="theme-note">自有或代工以具体产品与品牌的关系为准。</p></section>` : ''}
+        ${productBlock(f)}
         ${conflicts.length ? `<section class="intel-block intel-block-wide"><h3>相关冲突（${conflicts.length}）</h3>${conflicts.map(c => `<p>${escapeHtml(c.status)}：${escapeHtml(c.detail)}</p>`).join('')}</section>` : ''}
-        ${f.latestUpdate?.items?.length ? `<section class="intel-block intel-block-wide">
+        ${updates.length ? `<section class="intel-block intel-block-wide">
           <h3>最新动态（截至 ${escapeHtml(f.latestUpdate.asOf || '—')}） ${levelChip(f.latestUpdate.level)}</h3>
-          <ul class="intel-updates">${f.latestUpdate.items.map(i => `<li>${escapeHtml(i)}</li>`).join('')}</ul></section>` : ''}
-        <section class="intel-block intel-block-wide">
-          <h3>来源</h3>
+          <ul class="intel-updates">${updates.map(i => `<li>${escapeHtml(i)}</li>`).join('')}</ul></section>` : ''}
+        ${f.sources?.length ? `<details class="intel-block intel-block-wide">
+          <summary>公开来源（${f.sources.length}）</summary>
           ${sourceList(f.sources)}
-        </section>
+        </details>` : ''}
       </div>
     </div>`;
   }
@@ -1891,7 +2971,6 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const LEVEL_STYLE = { S: 'level-s', T: 'level-t', C: 'level-c', U: 'level-u' };
   const STATUS_LABEL = { 已定论: '已定论', 未定论: '未定论', 个案集合: '个案集合', 个案: '个案' };
 
   function escapeHtml(text) {
@@ -1902,19 +2981,22 @@
   function marketRecords(data,brandId) {
     const records=[];
     const add=(text,kind,scope,source,status)=>{
+      const prose=globalThis.PFDSDisplay?.prose;
+      if(prose) text=prose(text);
       if(!text||/^(无|未知|未记录|暂无|—)$/.test(String(text).trim()))return;
-      const same=records.find(r=>r.text===text&&r.kind===kind&&r.source===source);
+      if(/(?:未见|未提供|未收录|未披露).*(?:销量|销售额|排名|市场份额)|(?:销量|销售额|排名|市场份额).*(?:未见|未提供|未收录|未披露)/.test(String(text)))return;
+      const same=records.find(r=>r.text===text&&r.kind===kind);
       if(same){if(!same.scopes.includes(scope))same.scopes.push(scope);return;}
       records.push({text,kind,scopes:[scope],source:source||'',status:status||'原文记录，未独立核验'});
     };
     for(const f of data.brandFacts||[]){
       if(f.brandId!==brandId||!/定位|市场|销量|销售|口碑/.test(f.fieldLabel||''))continue;
-      add(f.valueText,/定位/.test(f.fieldLabel)?'定位原文':'市场表现原文',
+      add(f.valueText,/定位/.test(f.fieldLabel)?'品牌定位':'市场表现',
         f.fieldLabel,f.sourceText,f.verificationStatus);
     }
     for(const p of data.products||[]){
       if(p.brandId!==brandId)continue;
-      for(const [key,kind] of [['brand_positioning_raw','定位原文'],['market_position_raw','市场表现原文']]){
+      for(const [key,kind] of [['brand_positioning_raw','品牌定位'],['market_position_raw','市场表现']]){
         const text=p.details?.[key];
         // Identical SKU text is grouped by source file, retaining every associated SKU.
         add(text,kind,[p.product,p.flavor].filter(Boolean).join(' · '),p.source?.file,'产品页／底稿记录，范围以原文为准');
@@ -1924,24 +3006,33 @@
   }
   function marketPanel(records) {
     if(!records?.length)return '';
-    return '<section class="intel-block"><h3>定位与市场信息</h3><p class="theme-note">定位与市场声称不是品质评级。销量、销售额、会员数、排名分别阅读；不同产品范围、单位、渠道与时期不能混排。页面引用第三方报告，不代表本库已核对原报告。</p>'+
-      records.map(r=>'<details><summary>'+escapeHtml(r.kind+' · '+r.scopes[0]+(r.scopes.length>1?' 等'+r.scopes.length+'款记录':''))+'</summary><p class="intel-value">'+escapeHtml(r.text)+'</p>'+(r.scopes.length>1?'<p class="theme-note">收录于：'+escapeHtml(r.scopes.join('；'))+'（同文收录不等于每款均有独立统计）</p>':'')+'<p class="theme-note">'+escapeHtml(r.status)+'</p>'+(r.source?'<p class="theme-note">出处：'+escapeHtml(r.source)+'</p>':'')+'</details>').join('')+'</section>';
+    return '<section class="intel-block"><h3>定位与市场信息</h3><p class="theme-note">销量、销售额和排名请结合对应范围与统计时间阅读。</p>'+
+      records.map(r=>'<details><summary>'+escapeHtml(r.kind+' · '+r.scopes[0]+(r.scopes.length>1?' 等'+r.scopes.length+'款':''))+'</summary><p class="intel-value">'+escapeHtml(r.text)+'</p>'+(r.scopes.length>1?'<p class="theme-note">相关产品：'+escapeHtml(r.scopes.join('；'))+'</p>':'')+'</details>').join('')+'</section>';
   }
   // profileData（PET_FOOD_BRAND_PROFILE_DATA）提供同集团品牌关联（D090）。
   function collect(data, profileData) {
     const products = data.products || [];
     const brands = new Map();
     const nameToId = new Map();
+    const profiles = (profileData && profileData.profiles) || {};
     for (const p of products) {
       const bid = p.brandId;
-      if (!brands.has(bid)) brands.set(bid, { brandId: bid, name: p.brand, skuCount: 0, founded: null, operator: null, events: null, positioning: null, summary: null, existing: [], siblings: [], groupNormalized: '' });
+      if (!brands.has(bid)) brands.set(bid, { brandId: bid, name: p.brand, skuCount: 0, founded: null, operator: null, events: null, positioning: null, summary: null, existing: [], siblings: [], groupNormalized: '', products: [] });
       brands.get(bid).skuCount += 1;
+      // D120：产品对应落到 SKU 级。品牌页原先只显示「N 款」，看不到是哪几款。
+      // 这里从 dashboard 现算，不落静态快照，母稿一改就跟着变。
+      brands.get(bid).products.push({
+        series: p.presentation?.series || p.series || '', product: p.product || '', flavor: p.presentation?.label || p.flavor || '',
+        presentation:p.presentation, brand:p.brand, stageRaw:p.stageRaw, stage:p.stage, process:p.process,
+        packageSize: p.presentation?.specification || p.packageSize || '', factoryName: p.factoryName || '',
+        productionMode: p.productionMode || '', skuId: p.skuId || '',
+      });
       if (p.brand && !nameToId.has(p.brand)) nameToId.set(p.brand, bid);
     }
     for (const f of data.brandFacts || []) {
       const b = brands.get(f.brandId);
       if (!b) continue;
-      const label = f.fieldLabel || '';
+      const label = (f.fieldLabel || '').replace(/[（(](?:三层口径[·・])?D\d+核验[）)]/g,'');
       const value = f.valueText || '';
       if (label.includes('品牌成立时间')) b.founded = value;
       else if (label.includes('运营主体与集团关系')) b.operator = value;
@@ -1950,11 +3041,37 @@
       else if (label === '一句话背景摘要' && !b.summary) b.summary = value;
       else b.existing.push({ label, value });
     }
-    const profiles = (profileData && profileData.profiles) || {};
+    // D120：把「品牌集有、产品库 0 款」的品牌也纳入列表（当前只有 SC 星益生趣）。
+    // 此前 collect 只遍历 products，导致前瞻建档的品牌在页面上根本不存在——
+    // 「数据集里加了 SC」和「情报页能看到 SC」是两件事，这里补上后半件。
+    for (const [bid, profile] of Object.entries(profiles)) {
+      if (brands.has(bid)) continue;
+      brands.set(bid, { brandId: bid, name: profile.brandName || bid, skuCount: 0, founded: null, operator: null, events: null, positioning: null, summary: null, existing: [], siblings: [], groupNormalized: '', products: [] });
+    }
     for (const b of brands.values()) {
       const profile = profiles[b.brandId];
       if (!profile) continue;
       b.groupNormalized = profile.groupNormalized || '';
+      // fallback：该品牌在工作簿 brandFacts 里没有记录（前瞻建档 / 尚未建工作簿）时，
+      // 用品牌信息数据集的核验结果补缺。只补空，不覆盖 brandFacts。
+      if (profile.fallback) {
+        if (!b.founded && profile.fallback.founded) b.founded = profile.fallback.founded;
+        if (!b.operator && profile.fallback.operator) b.operator = profile.fallback.operator;
+        if (!b.positioning && profile.fallback.positioning) b.positioning = profile.fallback.positioning;
+        if (!b.events && (profile.fallback.events || []).length) {
+          b.eventsList = profile.fallback.events;
+        }
+        b.profileSource = profile.fallback.source || '品牌信息数据集';
+      }
+      // D131：外部核验结果与来源落到前台。此前品牌集核验辛苦做了，页面上却点不到出处，
+      // 只能读 JSON —— Charles 反馈「找不到数据来源」。这里把每个已核验字段的来源
+      // 连同链接一并呈现，可直接开原文复核；没有 URL 的保持纯文本，绝不伪造链接。
+      if (profile.verification) b.verification = profile.verification;
+      // D120：建档工厂关联（产品库 0 款时仍能看到「谁在生产」）
+      if (profile.relatedFactoryIds && profile.relatedFactoryIds.length) {
+        b.relatedFactoryIds = profile.relatedFactoryIds;
+        b.relatedFactoryNote = profile.relatedFactoryNote || '';
+      }
       b.siblings = (profile.siblings || []).map(s => ({
         name: s.name, inLibrary: !!s.inLibrary, note: s.note || '', level: s.level || 'C',
         brandId: nameToId.get(s.name) || ([...nameToId].filter(([name])=>name.split(/\s+/)[0] === s.name).length === 1 ? [...nameToId].find(([name])=>name.split(/\s+/)[0] === s.name)[1] : null),
@@ -1979,10 +3096,7 @@
     });
   }
 
-  function levelChip(level) {
-    const names = { S: '官网/官方', T: '权威媒体', C: '一般来源', U: '未证实' };
-    return `<span class="intel-chip ${LEVEL_STYLE[level] || 'level-u'}" title="来源分级 ${level}：${names[level] || '未证实'}">[${level || 'U'}] ${names[level] || '未证实'}</span>`;
-  }
+  function levelChip() { return ''; }
 
   // D111：来源外链渲染。与 factory-intel.js 的 sourceList() 保持同一套安全口径 ——
   // 只接受 http/https，避免 javascript: 之类被注入 href；无 URL 时返回纯文本，
@@ -1994,21 +3108,108 @@
   }
 
   function eventRow(ev) {
-    if (ev.raw) return `<li class="intel-event"><span class="intel-event-raw">${escapeHtml(ev.raw)}</span></li>`;
-    const statusCls = ev.status === '未定论' ? 'status-open' : (ev.status === '个案' || ev.status === '个案集合' ? 'status-case' : 'status-closed');
+    const hasSource = (ev.sources || []).some(s => /^https?:\/\//i.test(s.url || ''));
+    const toPublic = globalThis.PFDSDisplay?.prose || (v => String(v || ''));
+    if (ev.raw) {
+      const raw = toPublic(ev.raw);
+      return raw ? `<li class="intel-event"><span class="intel-event-raw">${escapeHtml(raw)}</span></li>` : '';
+    }
+    const statusCls = /未定论|处理中|维权中/.test(ev.status || '') ? 'status-open' : ev.status === '已定论' && hasSource ? 'status-closed' : 'status-case';
+    const statusText = ev.status === '已定论' && !hasSource ? '原状态已定论 · 出处待补' : (STATUS_LABEL[ev.status] || ev.status);
+    const summary = toPublic(ev.summary || '');
     return `<li class="intel-event">
       <span class="intel-event-date">${escapeHtml(ev.date)}</span>
       <span class="intel-event-body">
         <strong>${escapeHtml(ev.title)}</strong> ${levelChip(ev.level)}
-        <span class="intel-status ${statusCls}">${escapeHtml(STATUS_LABEL[ev.status] || ev.status)}</span>
-        <span class="intel-event-summary">${escapeHtml(ev.summary)}</span>
+        <span class="intel-status ${statusCls}">${escapeHtml(statusText)}</span>
+        <span class="intel-event-summary">${escapeHtml(summary)}</span>
+        ${ev.sources?.length ? `<span class="intel-event-summary">出处：${ev.sources.map(s => `${sourceLink(s.url, s.name || '查看来源')} ${levelChip(s.level, s.url)}`).join('；')}</span>` : ''}
       </span>
     </li>`;
   }
 
+  // D120：品牌详情里的「本库产品」清单——按系列分组，逐款列出口味/规格/工厂。
+  // 工厂名能匹配到工厂实体时做成跳转按钮，把「品牌 → 产品 → 工厂」串成一条可点的链。
+  function brandProductBlock(brand, extras) {
+    const list = brand.products || [];
+    if (!list.length) return '';
+    const cleanFactory = name => String(name || '').replace(/[（(]待背标确认[)）]\s*$/, '').trim();
+    const facMap = new Map((extras.factories || []).map(f => [cleanFactory(f.factoryName), f.factoryId]));
+    const groups = new Map();
+    for (const p of list) {
+      const key = p.series || '未分系列';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(p);
+    }
+    const inner = [...groups].map(([series, arr]) => {
+      const rows = arr.map(p => {
+        // 分组已是系列名，行内只展示口味 + 规格 + 工厂，避免系列名重复一遍
+        const flavor = p.flavor || '';
+        const size = p.packageSize ? ` <small>${escapeHtml(p.packageSize)}</small>` : '';
+        const displayFactory = cleanFactory(p.factoryName);
+        const fid = facMap.get(displayFactory);
+        const fac = displayFactory
+          ? (fid ? ` <button type="button" class="text-button intel-link" data-intel-factory="${escapeHtml(fid)}">${escapeHtml(displayFactory)}</button>` : ` <small>${escapeHtml(displayFactory)}</small>`)
+          : ' <small>工厂未记录</small>';
+        return `<li>${flavor ? escapeHtml(flavor) : '<span class="theme-note">配方／款式未标明</span>'}${size}${fac}</li>`;
+      }).join('');
+      return `<details class="intel-product-group"><summary>${escapeHtml(series)} <small>${arr.length} 款</small></summary><ul class="intel-products">${rows}</ul></details>`;
+    }).join('');
+    return `<section class="intel-block intel-block-wide">
+        <h3>产品（${list.length} 款 · 按系列）</h3>
+        ${inner}
+        <p class="theme-note">点击工厂名称可查看对应工厂信息。</p>
+      </section>`;
+  }
+
   // 品牌详情：上部档案卡网格（成立/运营/定位/同集团/工厂关联）+ 下部舆情时间线（保持原样）。
+  // D131：外部核验来源区块。数据来自 brand-profile-data.js 的 profile.verification
+  // （由品牌信息数据集投影而来）：每个已核验字段自带 sources，另有品牌级来源池。
+  // 前台仅展示可打开的公开来源；无链接的内部追索记录留在档案中。
+  const VER_FIELD_LABEL = { founded: '成立与发展', operator: '运营主体', group: '集团关系', positioning: '品牌定位' };
+
+  function verificationBlock(brand) {
+    const ver = brand.verification;
+    if (!ver) return '';
+    const rows = Object.entries(ver.fields || {}).map(([key, f]) => {
+      const linked = (f.sources || []).filter(s => /^https?:\/\//i.test(s.url || ''));
+      if (!linked.length) return '';
+      const body = linked.map(s => `${sourceLink(s.url, s.name)} ${levelChip(s.level, s.url)}`).join('、');
+      return `<li><strong>${escapeHtml(VER_FIELD_LABEL[key] || key)}</strong>
+        ${f.level ? levelChip(f.level) : ''}<br>${body}</li>`;
+    }).filter(Boolean).join('');
+    const pool = (ver.sources || []).filter(s => /^https?:\/\//i.test(s.url || ''));
+    const poolItems = pool.map(s => {
+      const note = /(?:D\d{3}.*(?:核验|复核|批次)|dashboard\s*现役值|与现有资料比对|未定位到|未检索到)/i.test(s.note || '') ? '' : s.note;
+      return `<li>${sourceLink(s.url, s.name)} ${levelChip(s.level, s.url)}${note ? `<p>${escapeHtml(note)}</p>` : ''}</li>`;
+    }).join('');
+    if (!rows && !poolItems) return '';
+    return `<section class="intel-block intel-block-wide">
+        <h3>资料来源${ver.lastVerifiedAt ? `（更新于 ${escapeHtml(ver.lastVerifiedAt)}）` : ''}</h3>
+        ${rows ? `<ul class="intel-verification">${rows}</ul>` : '<p class="theme-note">暂无可展示的公开来源。</p>'}
+        ${poolItems ? `<details><summary>公开来源 ${pool.length} 条</summary><ul class="intel-sources">${poolItems}</ul></details>` : ''}
+        ${rows || poolItems ? '<p class="theme-note">来源类型仅作参考；个案或投诉不等于普遍质量结论。</p>' : ''}
+      </section>`;
+  }
+
+  function eventsWithSources(brand) {
+    const events = brand.eventsList?.length ? brand.eventsList : parseEvents(brand.events);
+    const key = e => [e.date, e.title].map(v => String(v || '').normalize('NFKC').trim()).join('\n');
+    return events.map(ev => {
+      if (ev.raw || ev.sources?.length) return ev;
+      const matches = (brand.verification?.eventSources || []).filter(e => key(e) === key(ev));
+      // Only a unique event identity may supply citations; never borrow a brand-wide source.
+      return matches.length === 1 ? { ...ev, sources: matches[0].sources } : ev;
+    });
+  }
+
   function detailPanel(brand, extras = {}) {
-    const events = parseEvents(brand.events);
+    // D120：前瞻建档品牌没有工作簿 brandFacts，事件来自数据集的结构化数组，直接复用
+    const prose=globalThis.PFDSDisplay?.prose || (v=>String(v||''));
+    brand={...brand,founded:prose(brand.founded),operator:prose(brand.operator),positioning:prose(brand.positioning),
+      summary:/直播|供应链候选|当前可从|SKU/.test(brand.summary||'')?'':prose(brand.summary)};
+    const events = eventsWithSources(brand).filter(ev => !/(?:本次检索|未检索到|查询范围内[^。；]*未见|未见|暂无).{0,80}(?:召回记录|监管召回)/i.test([ev.raw,ev.title,ev.status,ev.summary].filter(Boolean).join(' ')));
+    const sourceBlock = verificationBlock(brand);
     const factories = extras.factories || [];
     const sibs = brand.siblings || [];
     const inLib = sibs.filter(s => s.brandId);
@@ -2017,19 +3218,28 @@
         <h3>同集团品牌${brand.groupNormalized ? ` · ${escapeHtml(brand.groupNormalized)}` : ''}</h3>
         ${inLib.length ? `<p class="intel-links">${inLib.map(s =>
           `<button type="button" class="text-button intel-link" data-intel-brand="${escapeHtml(s.brandId)}">${escapeHtml(s.name)}</button>`).join('')}</p>
-          <p class="theme-note">点击库内同集团品牌直接跳转其情报页。</p>`
-        : '<p class="theme-note">本项目产品库内无该品牌同集团的其他品牌。</p>'}
-        ${outLib.length ? `<p class="intel-sources">库外同集团品牌（未收录本项目产品库）：${outLib.map(s =>
+          <p class="theme-note">点击同集团品牌可查看相关信息。</p>`
+        : '<p class="theme-note">暂无其他同集团品牌信息。</p>'}
+        ${outLib.length ? `<p class="intel-sources">其他同集团品牌：${outLib.map(s =>
           /* D111：有 sourceUrl 的品牌名做成外链，点开可直接复核原文；
              无 URL 的保持纯文本 +原有说明，不生成假链接。 */
           `${s.sourceUrl ? sourceLink(s.sourceUrl, s.name) : escapeHtml(s.name)}${s.note ? `（${escapeHtml(s.note)}）` : ''}`).join('；')}</p>` : ''}
       </section>` : '';
+    // D120：现役关联为空时，退到「建档关联」——SC 这类产品库还没有 SKU 的品牌，
+    // 若只按产品工厂字段反推就会显示「0 家」，让人误以为工厂没建。
+    const pendingFactories = (!factories.length && brand.relatedFactoryIds && brand.relatedFactoryIds.length)
+      ? brand.relatedFactoryIds.map(id => (extras.allFactories || []).find(f => f.factoryId === id)).filter(Boolean)
+      : [];
     const factoryBlock = `<section class="intel-block intel-block-wide">
-        <h3>生产工厂（本库关联 ${factories.length} 家）</h3>
+        <h3>生产工厂</h3>
         ${factories.length ? `<p class="intel-links">${factories.map(f =>
-          `<button type="button" class="text-button intel-link" data-intel-factory="${escapeHtml(f.factoryId)}">${escapeHtml(f.factoryName)} <small>${f.type} · ${f.liveSkuCount} 款</small></button>`).join('')}</p>
-          <p class="theme-note">点击厂名查看规模、资质与来源；生产关系以具体产品资料为准。</p>`
-        : '<p class="theme-note">本库暂未收录该品牌产品的工厂名称。</p>'}
+          `<button type="button" class="text-button intel-link" data-intel-factory="${escapeHtml(f.factoryId)}">${escapeHtml(f.factoryName)} <small>${f.type} · ${f.liveBrands?.find(b=>b.brandId===brand.brandId)?.skuCount || 0} 款</small></button>`).join('')}</p>
+          <p class="theme-note">点击厂名查看工厂信息；生产关系以具体产品资料为准。</p>`
+        : pendingFactories.length
+          ? `<p class="intel-links">${pendingFactories.map(f =>
+              `<button type="button" class="text-button intel-link" data-intel-factory="${escapeHtml(f.factoryId)}">${escapeHtml(f.factoryName)} <small>${f.type}</small></button>`).join('')}</p>
+             <p class="theme-note">${escapeHtml(brand.relatedFactoryNote || '该品牌有相关工厂资料。')}</p>`
+          : '<p class="theme-note">暂未取得具体产品对应的工厂信息。</p>'}
       </section>`;
     return `<div class="intel-detail">
       <div class="intel-profile-head">
@@ -2040,20 +3250,21 @@
         <section class="intel-block intel-block-hero">
           <h3>成立与发展</h3>
           <p class="intel-value">${escapeHtml(brand.founded || '暂无资料')}</p>
-          <p class="theme-note">品牌成立、公司注册与集团并购是不同时间，分别阅读。</p>
         </section>
         <section class="intel-block">
           <h3>运营主体与集团关系</h3>
           <p class="intel-value">${escapeHtml(brand.operator || '暂无资料')}</p>
         </section>
-        ${brand.positioning ? `<section class="intel-block"><h3>品牌定位（现有资料）</h3><p class="intel-value">${escapeHtml(brand.positioning)}</p></section>` : ''}
+        ${brand.positioning ? `<section class="intel-block"><h3>品牌定位</h3><p class="intel-value">${escapeHtml(brand.positioning)}</p></section>` : ''}
         ${siblingBlock}
         ${factoryBlock}
+        ${sourceBlock ? `<details class="intel-block intel-block-wide"><summary>资料来源</summary>${sourceBlock}</details>` : ''}
+        ${brandProductBlock(brand, extras)}
       </div>
       <section class="intel-block">
         <h3>重要事件与召回记录</h3>
-        ${events.length ? `<ul class="intel-events">${events.map(eventRow).join('')}</ul>` : `<p>${escapeHtml(brand.events || '本库暂无事件记录，不代表没有相关事件。')}</p>`}
-        <p class="theme-note">来源分级：[S] 官网/官方 · [T] 权威媒体/监管 · [C] 一般来源 · [U] 未证实。请结合时间、涉及产品和原始来源阅读；个案或投诉不等于已证实因果，也不代表当前全部产品的状态。</p>
+        ${events.length ? `<ul class="intel-events">${events.map(eventRow).join('')}</ul>` : `<p>${escapeHtml('暂无可展示的事件记录。')}</p>`}
+        <p class="theme-note">请结合时间、涉及产品和公开来源阅读；个案或投诉不等于已证实因果，也不代表当前全部产品的状态。</p>
       </section>
     </div>`;
   }
@@ -2120,7 +3331,7 @@
           <li>
             <button type="button" class="intel-brand-row${f.factoryId === activeFactoryId ? ' active' : ''}" data-intel-pick="factory" data-factory-id="${escapeHtml(f.factoryId)}">
               <span class="intel-brand-name">${escapeHtml(f.factoryName)}</span>
-              <span class="intel-brand-meta">${f.type} · ${f.liveSkuCount} 款</span>
+              <span class="intel-brand-meta">${escapeHtml(f.type)} · ${f.liveSkuCount || 0} 款</span>
             </button>
           </li>`).join('') || '<li class="theme-note">无匹配工厂</li>';
       }
@@ -2134,7 +3345,10 @@
     function renderMain() {
       if (mode === 'brand') {
         const active = brands.find(b => b.brandId === activeBrandId);
-        const extras = { factories: active ? (association.byBrandId.get(active.brandId) || []) : [] };
+        const extras = {
+          factories: active ? (association.byBrandId.get(active.brandId) || []) : [],
+          allFactories: factories,
+        };
         mainEl.innerHTML = active ? detailPanel(active, extras) : '';
       } else {
         const active = factories.find(f => f.factoryId === activeFactoryId);
@@ -2189,7 +3403,7 @@
     };
   }
 
-  return { collect, parseEvents, mount, detailPanel, marketRecords, marketPanel };
+  return { collect, parseEvents, mount, detailPanel, marketRecords, marketPanel, eventsWithSources, eventRow };
 });
 
 ;
@@ -2877,7 +4091,7 @@
     const context=p=>api.context(p);
     const stamp=p=>E.snapshot(p,context(p));
     const judgment=p=>root.PFDSSelectionReviewed.resolve(p,stamp(p),records[p.skuId]);
-    panel.innerHTML=`<div class="panel-heading"><div><p class="section-kicker">${visitor?'偏好探索 · 测试中':'内部测试 · 不写产品底稿'}</p><h2>选粮偏好实验室</h2></div></div>
+    panel.innerHTML=`<div class="panel-heading"><div><p class="section-kicker">${visitor?'偏好探索 · 测试中':'偏好探索 · 测试中'}</p><h2>偏好与权重 <small>测试中</small></h2></div></div>
       <p>先看是否适用、有没有需要排除的问题，再看你的取舍。猫已经吃得稳定，不必因为这里的分数换粮。</p>
       <p class="reading-note">各阶段产品均可试评；为具体猫选粮时，请按适用阶段筛选。不同阶段的分数不代表可以互相替代。</p>
       <div class="edit-grid">
@@ -2956,7 +4170,7 @@
         ${tr('适用提示',results.map(s=>esc(s.trialBlock||'仅作偏好试评，未核定安全')), 'lab-note-row')}
       </tbody></table></div><p class="reading-note">50*是未知暂用，不是评为中等；候选50表示部分依据支持。偏好匹配100只代表符合所选条件，不是品质满分。当前为粗粒度试评，覆盖率包含候选判断，不作精细排名。点击产品名看资料。</p>`;
       const factText=fs=>fs.length?fs.map(f=>f.fieldLabel+'：'+f.valueText+'（'+(f.verificationStatus||'状态未注明')+'；来源：'+(f.sourceText||'未列')+'）').join('；'):'尚无可用记录，不代表没有';
-      const linked='<details class="tool-disclosure"><summary>品牌、工厂与功能依据 · 并列查看</summary><p class="reading-note">资料用于支持稳妥／配方判断，不按品牌年龄、资质数量或宣传字数自动加分。收录程度不是品牌透明度评分，也不等于产品质量；未收录可能是尚未整理。功能不选需求、不自动加分；研究原文不等于当前SKU功效已证实。事件按时间、地区和批次核对，不按投诉条数扣分。</p><div class="table-wrap"><table class="compare-table"><thead><tr><th>依据</th>'+rows.map(p=>'<th>'+esc(api.label(p))+'</th>').join('')+'</tr></thead><tbody>'+
+      const linked='<details class="tool-disclosure"><summary>品牌、工厂与功能依据 · 并列查看</summary><p class="reading-note">资料用于支持稳妥／配方判断，不按品牌年龄、资质数量或宣传字数自动加分。收录程度不是品牌透明度评分，也不等于产品质量；未收录可能是尚未整理。功能不选需求、不自动加分；研究原文不等于本款产品功效已证实。事件按时间、地区和批次核对，不按投诉条数扣分。</p><div class="table-wrap"><table class="compare-table"><thead><tr><th>依据</th>'+rows.map(p=>'<th>'+esc(api.label(p))+'</th>').join('')+'</tr></thead><tbody>'+
         tr('品牌历史',summaries.map(s=>esc(factText(s.history))))+
         tr('市场背景（不直接计分）',summaries.map(s=>esc(factText(s.market))))+
         tr('工厂对应',summaries.map((s,i)=>esc(rows[i].factoryName||'未收录')+'<small>'+esc(s.factoryLinked?'已匹配工厂情报；非批次核验':'未明确关联，不借其他厂能力加分')+'</small>'))+
@@ -3032,12 +4246,14 @@
 (function () {
   'use strict';
 
-  var ENDPOINT = 'http公开资料记录';
+  var ENDPOINT = 'https://api.web3forms.com/submit';
 
   /* 占位符：Charles 需要去 app.web3forms.com 用接收邮箱申请一个 key 贴进来。
    * 未替换时模块会降级 —— 按钮可点但明确提示「尚未启用」，不会静默吞掉提交。 */
   var ACCESS_KEY = 'REPLACE_WITH_WEB3FORMS_ACCESS_KEY';
   var PLACEHOLDER = 'REPLACE_WITH_WEB3FORMS_ACCESS_KEY';
+  var EXTERNAL_FORM_URL = 'https://my.feishu.cn/share/base/shrcnA1E6hHUvm6CnvPIwSlv5Fh';
+  var hasExternalForm = EXTERNAL_FORM_URL.length > 0;
 
   var CATEGORIES = [
     { value: '数据纠错', label: '数据纠错（某款产品的信息有误）' },
@@ -3322,16 +4538,52 @@
     btn.type = 'button';
     btn.id = 'feedbackTrigger';
     btn.className = 'fb-trigger';
-    btn.textContent = configured ? '意见反馈' : '反馈（未启用）';
+    btn.textContent = configured ? '意见反馈' : (hasExternalForm ? '催更 / 反馈' : '反馈（未启用）');
     btn.setAttribute('aria-haspopup', 'dialog');
     btn.onclick = function () {
       if (configured) openDialog();
+      else if (hasExternalForm) openExternalFormDialog();
       else openDialogWithDisabledNotice();
     };
 
     wrap.appendChild(btn);
     if (anchor.before) anchor.parent.insertBefore(wrap, anchor.before);
     else anchor.parent.appendChild(wrap);
+  }
+
+  function openExternalFormDialog() {
+    var dlg = document.getElementById('feedbackExternalDialog');
+    if (!dlg) {
+      dlg = document.createElement('dialog');
+      dlg.id = 'feedbackExternalDialog';
+      dlg.className = 'fb-dialog';
+      dlg.setAttribute('aria-label', '催更与纠错反馈');
+      dlg.innerHTML = [
+        '<div class="fb-head">',
+        '  <div><h2>催更与纠错反馈</h2><p>你的反馈会直接进入维护清单，不会直接改动页面数据。</p></div>',
+        '  <button type="button" class="fb-close" id="fbExtClose" aria-label="关闭">×</button>',
+        '</div>',
+        '<div class="fb-body">',
+        '  <div class="fb-context" id="fbExtContext" hidden></div>',
+        '  <p class="fb-hint">支持提交：<strong>催更没收录的猫粮</strong>、<strong>价格/背标纠错</strong>、或<strong>体验建议</strong>。</p>',
+        '  <div class="fb-actions" style="margin-top:14px">',
+        '    <a class="fb-submit" style="display:inline-flex;align-items:center;justify-content:center;text-decoration:none" href="' + escapeHtml(EXTERNAL_FORM_URL) + '" target="_blank" rel="noopener noreferrer">前往飞书表单填写 ↗</a>',
+        '  </div>',
+        '</div>'
+      ].join('');
+      document.body.appendChild(dlg);
+      document.getElementById('fbExtClose').onclick = function () { dlg.close(); };
+    }
+    var ctx = document.getElementById('fbExtContext');
+    var label = currentContextLabel();
+    if (label) {
+      ctx.hidden = false;
+      ctx.innerHTML = '当前查看产品：<strong>' + escapeHtml(label) + '</strong>';
+    } else {
+      ctx.hidden = true;
+      ctx.textContent = '';
+    }
+    dlg.showModal();
   }
 
   /* 降级路径：key 未配置时，弹窗仍可打开，但明说「尚未启用」并禁用提交，
@@ -3460,7 +4712,7 @@
     btn.type = 'button';
     btn.id = 'fbDetailEntry';
     btn.className = 'fb-detail-btn';
-    btn.textContent = configured ? '对这款产品提反馈' : '产品反馈（未启用）';
+    btn.textContent = (configured || hasExternalForm) ? '对这款产品提反馈' : '产品反馈（未启用）';
     btn.onclick = function () {
       /* 两版详情结构不同：
        *   v0.2：.detail-title = <h2>产品名</h2>，.muted = 品牌·系列·口味
@@ -3488,7 +4740,7 @@
     };
 
     wrap.appendChild(btn);
-    wrap.appendChild(hintNode(configured ? '提交反馈不会直接改动产品资料。' : '在线接收尚未启用；可将产品名和问题直接告诉维护者。'));
+    wrap.appendChild(hintNode((configured || hasExternalForm) ? '提交反馈不会直接改动产品资料。' : '在线接收尚未启用；可将产品名和问题直接告诉维护者。'));
     body.appendChild(wrap);
   }
 
@@ -3526,7 +4778,7 @@
     /* 提供一个显式入口，供详情等场景带产品名调用；不侵入 app.js。 */
     window.openFeedback = function (productText) {
       contextProduct = productText ? { product: productText } : null;
-      if (configured) openDialog(); else openDialogWithDisabledNotice();
+      if (configured) openDialog(); else if (hasExternalForm) openExternalFormDialog(); else openDialogWithDisabledNotice();
     };
 
     /* 适配层自检：如果连详情容器和顶栏都认不到，说明这一版的 DOM 变了，
@@ -3558,6 +4810,1348 @@
 
 ;
 globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>pending?[]:rows};
+;
+(function(root,factory){if(typeof module==='object'&&module.exports)module.exports=factory();else root.PFDSSupplementReviewed=factory();})(typeof globalThis!=='undefined'?globalThis:this,function(){'use strict';return {
+  "pub_f085a5f42e791199ea12:171:79cfd98e:5bb28b9a": {
+    "category": "原料来源与生产",
+    "title": "鱼油原料介绍",
+    "text": "品牌介绍所用冰岛鱼油含Omega-3、DHA和EPA；其他原料来源以本款资料为准。",
+    "scope": "7+款商品页面介绍。"
+  },
+  "pub_cf500187235db3602075:476:245b1fae:9d7372c2": {
+    "category": "配方与投料量",
+    "title": "核心原料投料量",
+    "text": "鲜鸡肉2600kg、鲜鸡胸肉480kg、红薯粉130kg、鸡油100kg、木薯淀粉90kg、鸡肝粉20kg、蛋粉20kg、奶酪粉10kg。",
+    "scope": "白袋子5.0强壮款页面。"
+  },
+  "pub_d2c2567ab0333b1f8c43:175:23b3a98f:91f529c3": {
+    "coveredField": "package_size_raw",
+    "coveredFingerprint": "75:d1d1fea0:f580e2b4"
+  },
+  "pub_49bfce67cb92805be42d:198:321f9d38:5f6433ec": {
+    "category": "配方卖点与功能声称",
+    "title": "系列关节原料介绍",
+    "text": "品牌在黑金系列页面介绍氨糖、硫酸软骨素、透明质酸和姜黄素等关节相关原料；各款配料及添加量以对应产品为准。该介绍不等同于本款的临床试验结果。",
+    "scope": "黑金系列介绍。",
+    "coveredField": "marketing_claims_raw",
+    "coveredFingerprint": "264:cbb0125b:53369827"
+  },
+  "pub_dec78fbc475e44fb6439:198:321f9d38:5f6433ec": {
+    "category": "配方卖点与功能声称",
+    "title": "系列关节原料介绍",
+    "text": "品牌在黑金系列页面介绍氨糖、硫酸软骨素、透明质酸和姜黄素等关节相关原料；各款配料及添加量以对应产品为准。该介绍不等同于本款的临床试验结果。",
+    "scope": "黑金系列介绍。",
+    "coveredField": "marketing_claims_raw",
+    "coveredFingerprint": "260:544f1ad7:a48a485b"
+  },
+  "pub_1619b59ac38136d47e72:165:5a437d23:e59dbaef": {
+    "category": "配方卖点与功能声称",
+    "title": "系列质量与冻干配方",
+    "text": "品牌介绍原料溯源和质量检测；页面标示冻干拼配6%，配料表中包括冻干鸡胸肉4%及冻干蛋黄粒2%。",
+    "scope": "黑金2.0系列页面；具体配方以本款为准。"
+  },
+  "pub_9da1073f235458737504:165:5a437d23:e59dbaef": {
+    "category": "配方卖点与功能声称",
+    "title": "系列质量与冻干配方",
+    "text": "品牌介绍原料溯源和质量检测；页面标示冻干拼配6%，配料表中包括冻干鸡胸肉4%及冻干蛋黄粒2%。",
+    "scope": "黑金2.0系列页面；具体配方以本款为准。"
+  },
+  "pub_49bfce67cb92805be42d:165:5a437d23:e59dbaef": {
+    "category": "配方卖点与功能声称",
+    "title": "系列质量与冻干配方",
+    "text": "品牌介绍原料溯源和质量检测；页面标示冻干拼配6%，配料表中包括冻干鸡胸肉4%及冻干蛋黄粒2%。",
+    "scope": "黑金2.0系列页面；具体配方以本款为准。"
+  },
+  "pub_dec78fbc475e44fb6439:165:5a437d23:e59dbaef": {
+    "category": "配方卖点与功能声称",
+    "title": "系列质量与冻干配方",
+    "text": "品牌介绍原料溯源和质量检测；页面标示冻干拼配6%，配料表中包括冻干鸡胸肉4%及冻干蛋黄粒2%。",
+    "scope": "黑金2.0系列页面；具体配方以本款为准。"
+  },
+  "pub_9971171faa5abd92cfcc:161:982ff8ef:aff4b62b": {
+    "category": "喂食与换粮",
+    "title": "换粮提示",
+    "text": "页面文字称七日换粮，图示为十日过渡：第1–3天新粮25%，第4–6天50%，第7–9天75%，第10天100%；请结合猫咪情况逐步过渡。",
+    "scope": "同商品页面的换粮提示。"
+  },
+  "pub_0293eacda409d19f2a88:161:982ff8ef:aff4b62b": {
+    "category": "喂食与换粮",
+    "title": "换粮提示",
+    "text": "页面文字称七日换粮，图示为十日过渡：第1–3天新粮25%，第4–6天50%，第7–9天75%，第10天100%；请结合猫咪情况逐步过渡。",
+    "scope": "同商品页面的换粮提示。"
+  },
+  "pub_58648630c07a7ebc69d9:161:982ff8ef:aff4b62b": {
+    "category": "喂食与换粮",
+    "title": "换粮提示",
+    "text": "页面文字称七日换粮，图示为十日过渡：第1–3天新粮25%，第4–6天50%，第7–9天75%，第10天100%；请结合猫咪情况逐步过渡。",
+    "scope": "同商品页面的换粮提示。"
+  },
+  "pub_0ebf476efa5cdce4cc27:161:982ff8ef:aff4b62b": {
+    "category": "喂食与换粮",
+    "title": "换粮提示",
+    "text": "页面文字称七日换粮，图示为十日过渡：第1–3天新粮25%，第4–6天50%，第7–9天75%，第10天100%；请结合猫咪情况逐步过渡。",
+    "scope": "同商品页面的换粮提示。"
+  },
+  "pub_e44859f21fdb7d2b0d1e:161:982ff8ef:aff4b62b": {
+    "category": "喂食与换粮",
+    "title": "换粮提示",
+    "text": "页面文字称七日换粮，图示为十日过渡：第1–3天新粮25%，第4–6天50%，第7–9天75%，第10天100%；请结合猫咪情况逐步过渡。",
+    "scope": "同商品页面的换粮提示。"
+  },
+  "pub_b28f8db7df776c4849e6:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_4c8fa4d6afba59def71a:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_4eed8b0c77ff5502290d:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_52b6cef77939270e1170:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_3e157fa7f124e4f5b32f:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_4afb568bc611a587ff6f:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_4c699081cfafe4964799:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_e1ad89c02d7d82260276:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_3819727136521e12619e:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_0358fcc91cc09203c014:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_6baa148cd857b4744fce:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_b3ddcbf3b878b8093018:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_308ef7893a95f7df60c9:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_2a202e8b68a78966f1ab:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_5a33e019869668cccd2d:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_eb7d38f878b96e8e199b:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_ee400b28a507867ba090:162:cda24567:1064e17b": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "商家介绍，颗粒中的白色丝状物或深色小颗粒可能与原料和加工有关；此说明不能用于判断具体实物中的异物或异常，遇到异常应联系商家核实。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_9971171faa5abd92cfcc:220:5f661ff:1cc6dd73": {
+    "category": "配方卖点与功能声称",
+    "title": "工艺与页面调研",
+    "text": "品牌介绍600MPa超高压处理，并称4.54kg包装的冻干喷涂量约相当于28g冻干试吃装；适口性与软便改善数据来自页面所述的用户调研，未列出各口味的样品及完整方法。“肠道吸收率提升”不能直接作为全肠道消化率。",
+    "scope": "同商品页面的系列介绍，具体工艺及配方以本款为准。"
+  },
+  "pub_0293eacda409d19f2a88:220:5f661ff:1cc6dd73": {
+    "category": "配方卖点与功能声称",
+    "title": "工艺与页面调研",
+    "text": "品牌介绍600MPa超高压处理，并称4.54kg包装的冻干喷涂量约相当于28g冻干试吃装；适口性与软便改善数据来自页面所述的用户调研，未列出各口味的样品及完整方法。“肠道吸收率提升”不能直接作为全肠道消化率。",
+    "scope": "同商品页面的系列介绍，具体工艺及配方以本款为准。"
+  },
+  "pub_58648630c07a7ebc69d9:220:5f661ff:1cc6dd73": {
+    "category": "配方卖点与功能声称",
+    "title": "工艺与页面调研",
+    "text": "品牌介绍600MPa超高压处理，并称4.54kg包装的冻干喷涂量约相当于28g冻干试吃装；适口性与软便改善数据来自页面所述的用户调研，未列出各口味的样品及完整方法。“肠道吸收率提升”不能直接作为全肠道消化率。",
+    "scope": "同商品页面的系列介绍，具体工艺及配方以本款为准。"
+  },
+  "pub_0ebf476efa5cdce4cc27:220:5f661ff:1cc6dd73": {
+    "category": "配方卖点与功能声称",
+    "title": "工艺与页面调研",
+    "text": "品牌介绍600MPa超高压处理，并称4.54kg包装的冻干喷涂量约相当于28g冻干试吃装；适口性与软便改善数据来自页面所述的用户调研，未列出各口味的样品及完整方法。“肠道吸收率提升”不能直接作为全肠道消化率。",
+    "scope": "同商品页面的系列介绍，具体工艺及配方以本款为准。"
+  },
+  "pub_e44859f21fdb7d2b0d1e:220:5f661ff:1cc6dd73": {
+    "category": "配方卖点与功能声称",
+    "title": "工艺与页面调研",
+    "text": "品牌介绍600MPa超高压处理，并称4.54kg包装的冻干喷涂量约相当于28g冻干试吃装；适口性与软便改善数据来自页面所述的用户调研，未列出各口味的样品及完整方法。“肠道吸收率提升”不能直接作为全肠道消化率。",
+    "scope": "同商品页面的系列介绍，具体工艺及配方以本款为准。"
+  },
+  "pub_b28f8db7df776c4849e6:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_4c8fa4d6afba59def71a:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_4eed8b0c77ff5502290d:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_52b6cef77939270e1170:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_3e157fa7f124e4f5b32f:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_4afb568bc611a587ff6f:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_4c699081cfafe4964799:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_e1ad89c02d7d82260276:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_3819727136521e12619e:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_0358fcc91cc09203c014:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_6baa148cd857b4744fce:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_b3ddcbf3b878b8093018:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_308ef7893a95f7df60c9:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_2a202e8b68a78966f1ab:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_5a33e019869668cccd2d:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_eb7d38f878b96e8e199b:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_ee400b28a507867ba090:101:179d7f12:c6b9cbfe": {
+    "category": "喂食与换粮",
+    "title": "换粮与饮水",
+    "text": "商品页面建议约10天逐步换粮：第1天新粮25%，第3天50%，第6天75%，第10天完全换为新粮；可根据猫咪情况调整，并准备清洁饮水。",
+    "scope": "鲜肉烘焙系列商品页面说明。"
+  },
+  "pub_9971171faa5abd92cfcc:180:1d0380fc:1fe66b00": {
+    "category": "包装与保存",
+    "title": "储存与包装",
+    "text": "每次取用后封好包装，置于阴凉干燥处；潮湿环境应注意密封。品牌称10lb大包装的透气装置逐步更新，其他规格及实际包装以购买时为准。",
+    "scope": "同商品页面说明。"
+  },
+  "pub_0293eacda409d19f2a88:180:1d0380fc:1fe66b00": {
+    "category": "包装与保存",
+    "title": "储存与包装",
+    "text": "每次取用后封好包装，置于阴凉干燥处；潮湿环境应注意密封。品牌称10lb大包装的透气装置逐步更新，其他规格及实际包装以购买时为准。",
+    "scope": "同商品页面说明。"
+  },
+  "pub_58648630c07a7ebc69d9:180:1d0380fc:1fe66b00": {
+    "category": "包装与保存",
+    "title": "储存与包装",
+    "text": "每次取用后封好包装，置于阴凉干燥处；潮湿环境应注意密封。品牌称10lb大包装的透气装置逐步更新，其他规格及实际包装以购买时为准。",
+    "scope": "同商品页面说明。"
+  },
+  "pub_0ebf476efa5cdce4cc27:180:1d0380fc:1fe66b00": {
+    "category": "包装与保存",
+    "title": "储存与包装",
+    "text": "每次取用后封好包装，置于阴凉干燥处；潮湿环境应注意密封。品牌称10lb大包装的透气装置逐步更新，其他规格及实际包装以购买时为准。",
+    "scope": "同商品页面说明。"
+  },
+  "pub_e44859f21fdb7d2b0d1e:180:1d0380fc:1fe66b00": {
+    "category": "包装与保存",
+    "title": "储存与包装",
+    "text": "每次取用后封好包装，置于阴凉干燥处；潮湿环境应注意密封。品牌称10lb大包装的透气装置逐步更新，其他规格及实际包装以购买时为准。",
+    "scope": "同商品页面说明。"
+  },
+  "pub_9971171faa5abd92cfcc:141:715c3908:fadb60ac": {
+    "category": "喂食与换粮",
+    "title": "使用提示",
+    "text": "品牌提示：产品含迷迭香；有癫痫或惊厥病史的猫，选粮前可核对成分并咨询兽医。",
+    "scope": "商家提示，具体适用性请咨询兽医。"
+  },
+  "pub_0293eacda409d19f2a88:141:715c3908:fadb60ac": {
+    "category": "喂食与换粮",
+    "title": "使用提示",
+    "text": "品牌提示：产品含迷迭香；有癫痫或惊厥病史的猫，选粮前可核对成分并咨询兽医。",
+    "scope": "商家提示，具体适用性请咨询兽医。"
+  },
+  "pub_58648630c07a7ebc69d9:141:715c3908:fadb60ac": {
+    "category": "喂食与换粮",
+    "title": "使用提示",
+    "text": "品牌提示：产品含迷迭香；有癫痫或惊厥病史的猫，选粮前可核对成分并咨询兽医。",
+    "scope": "商家提示，具体适用性请咨询兽医。"
+  },
+  "pub_0ebf476efa5cdce4cc27:141:715c3908:fadb60ac": {
+    "category": "喂食与换粮",
+    "title": "使用提示",
+    "text": "品牌提示：产品含迷迭香；有癫痫或惊厥病史的猫，选粮前可核对成分并咨询兽医。",
+    "scope": "商家提示，具体适用性请咨询兽医。"
+  },
+  "pub_e44859f21fdb7d2b0d1e:141:715c3908:fadb60ac": {
+    "category": "喂食与换粮",
+    "title": "使用提示",
+    "text": "品牌提示：产品含迷迭香；有癫痫或惊厥病史的猫，选粮前可核对成分并咨询兽医。",
+    "scope": "商家提示，具体适用性请咨询兽医。"
+  },
+  "pub_9971171faa5abd92cfcc:134:deb25001:9031d975": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "品牌表示，不同批次或同一袋内的颗粒颜色、气味和质地可能有差异；出现明显异常时请勿仅凭此说明判断是否安全。",
+    "scope": "品牌页面说明。"
+  },
+  "pub_0293eacda409d19f2a88:134:deb25001:9031d975": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "品牌表示，不同批次或同一袋内的颗粒颜色、气味和质地可能有差异；出现明显异常时请勿仅凭此说明判断是否安全。",
+    "scope": "品牌页面说明。"
+  },
+  "pub_58648630c07a7ebc69d9:134:deb25001:9031d975": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "品牌表示，不同批次或同一袋内的颗粒颜色、气味和质地可能有差异；出现明显异常时请勿仅凭此说明判断是否安全。",
+    "scope": "品牌页面说明。"
+  },
+  "pub_0ebf476efa5cdce4cc27:134:deb25001:9031d975": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "品牌表示，不同批次或同一袋内的颗粒颜色、气味和质地可能有差异；出现明显异常时请勿仅凭此说明判断是否安全。",
+    "scope": "品牌页面说明。"
+  },
+  "pub_e44859f21fdb7d2b0d1e:134:deb25001:9031d975": {
+    "category": "产品外观说明",
+    "title": "产品外观说明",
+    "text": "品牌表示，不同批次或同一袋内的颗粒颜色、气味和质地可能有差异；出现明显异常时请勿仅凭此说明判断是否安全。",
+    "scope": "品牌页面说明。"
+  },
+  "pub_b28f8db7df776c4849e6:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_4c8fa4d6afba59def71a:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_4eed8b0c77ff5502290d:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_52b6cef77939270e1170:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_3e157fa7f124e4f5b32f:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_4afb568bc611a587ff6f:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_4c699081cfafe4964799:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_e1ad89c02d7d82260276:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_3819727136521e12619e:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_0358fcc91cc09203c014:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_6baa148cd857b4744fce:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_b3ddcbf3b878b8093018:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_308ef7893a95f7df60c9:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_2a202e8b68a78966f1ab:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_5a33e019869668cccd2d:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_eb7d38f878b96e8e199b:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_ee400b28a507867ba090:146:700de28e:1a52211a": {
+    "category": "生产资料",
+    "title": "生产许可证标签",
+    "text": "商家说明：标签证号因许可证换发按生产日期区分，2026年5月8日前为2024（15046），当日及之后为2026（15046）。具体证照和适用范围尚待核验。",
+    "scope": "商品页面说明。"
+  },
+  "pub_b28f8db7df776c4849e6:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_4c8fa4d6afba59def71a:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_4eed8b0c77ff5502290d:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_52b6cef77939270e1170:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_3e157fa7f124e4f5b32f:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_4afb568bc611a587ff6f:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_4c699081cfafe4964799:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_e1ad89c02d7d82260276:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_3819727136521e12619e:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_0358fcc91cc09203c014:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_6baa148cd857b4744fce:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_b3ddcbf3b878b8093018:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_308ef7893a95f7df60c9:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_2a202e8b68a78966f1ab:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_5a33e019869668cccd2d:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_eb7d38f878b96e8e199b:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_ee400b28a507867ba090:312:2695378e:8f2d8d2a": {
+    "category": "品牌与市场资料",
+    "title": "品牌合作与质量展示",
+    "text": "品牌页面介绍了与中国农业大学动物科学技术学院等机构的合作，并展示质量检验与品牌荣誉；相关介绍不等于本款独立检测结果。",
+    "scope": "品牌及店铺页面展示。"
+  },
+  "pub_b28f8db7df776c4849e6:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_4c8fa4d6afba59def71a:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_4eed8b0c77ff5502290d:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_52b6cef77939270e1170:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_3e157fa7f124e4f5b32f:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_4afb568bc611a587ff6f:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_4c699081cfafe4964799:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_e1ad89c02d7d82260276:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_3819727136521e12619e:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_0358fcc91cc09203c014:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_6baa148cd857b4744fce:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_b3ddcbf3b878b8093018:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_308ef7893a95f7df60c9:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_2a202e8b68a78966f1ab:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_5a33e019869668cccd2d:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_eb7d38f878b96e8e199b:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_ee400b28a507867ba090:154:2efd20f9:a9c5005": {
+    "category": "包装与保存",
+    "title": "使用与保存",
+    "text": "常温避光保存，开封后尽快喂食；如发生胀袋等异常情况请勿喂食。独立包装及保质期见本款规格信息。",
+    "scope": "鲜肉烘焙系列页面说明。"
+  },
+  "pub_279aae418b0d398fda12:70:9f4d6577:d76c1753": {
+    "category": "包装与保存",
+    "title": "使用提示",
+    "text": "开袋即食；如发生霉变等异常情况，请勿喂食。包装及保质期见本款规格信息。",
+    "scope": "本商品页面说明。"
+  },
+  "pub_f1c592d4c10c756d8139:70:9f4d6577:d76c1753": {
+    "category": "包装与保存",
+    "title": "使用提示",
+    "text": "开袋即食；如发生霉变等异常情况，请勿喂食。包装及保质期见本款规格信息。",
+    "scope": "本商品页面说明。"
+  },
+  "pub_b28f8db7df776c4849e6:197:c17baa9a:4d6d0a1e": {
+    "category": "适用阶段",
+    "title": "适用阶段说明",
+    "text": "页面选品指南标示幼猫粮适用1–12月龄，另一分阶图标示2–12月龄。各款具体饲喂量以对应款表格为准。",
+    "scope": "本链接鲜肉烘焙系列幼猫款；不同页面表述存在差异。"
+  },
+  "pub_4c8fa4d6afba59def71a:197:c17baa9a:4d6d0a1e": {
+    "category": "适用阶段",
+    "title": "适用阶段说明",
+    "text": "页面选品指南标示幼猫粮适用1–12月龄，另一分阶图标示2–12月龄。各款具体饲喂量以对应款表格为准。",
+    "scope": "本链接鲜肉烘焙系列幼猫款；不同页面表述存在差异。"
+  },
+  "pub_4c699081cfafe4964799:197:c17baa9a:4d6d0a1e": {
+    "category": "适用阶段",
+    "title": "适用阶段说明",
+    "text": "页面选品指南标示幼猫粮适用1–12月龄，另一分阶图标示2–12月龄。各款具体饲喂量以对应款表格为准。",
+    "scope": "本链接鲜肉烘焙系列幼猫款；不同页面表述存在差异。"
+  },
+  "pub_e1ad89c02d7d82260276:197:c17baa9a:4d6d0a1e": {
+    "category": "适用阶段",
+    "title": "适用阶段说明",
+    "text": "页面选品指南标示幼猫粮适用1–12月龄，另一分阶图标示2–12月龄。各款具体饲喂量以对应款表格为准。",
+    "scope": "本链接鲜肉烘焙系列幼猫款；不同页面表述存在差异。"
+  },
+  "pub_308ef7893a95f7df60c9:197:c17baa9a:4d6d0a1e": {
+    "category": "适用阶段",
+    "title": "适用阶段说明",
+    "text": "页面选品指南标示幼猫粮适用1–12月龄，另一分阶图标示2–12月龄。各款具体饲喂量以对应款表格为准。",
+    "scope": "本链接鲜肉烘焙系列幼猫款；不同页面表述存在差异。"
+  },
+  "pub_5a33e019869668cccd2d:197:c17baa9a:4d6d0a1e": {
+    "category": "适用阶段",
+    "title": "适用阶段说明",
+    "text": "页面选品指南标示幼猫粮适用1–12月龄，另一分阶图标示2–12月龄。各款具体饲喂量以对应款表格为准。",
+    "scope": "本链接鲜肉烘焙系列幼猫款；不同页面表述存在差异。"
+  },
+  "pub_279aae418b0d398fda12:171:8496fb39:b7ced5b5": {
+    "category": "适用阶段",
+    "title": "适用阶段说明",
+    "text": "商品页面标注适用于≥2月龄的猫；幼猫喂食表另从1–4月龄列示，两个页面表述存在差异。",
+    "scope": "霸弗烘焙鸡肉及乳鸽两款的商品页面。"
+  },
+  "pub_f1c592d4c10c756d8139:171:8496fb39:b7ced5b5": {
+    "category": "适用阶段",
+    "title": "适用阶段说明",
+    "text": "商品页面标注适用于≥2月龄的猫；幼猫喂食表另从1–4月龄列示，两个页面表述存在差异。",
+    "scope": "霸弗烘焙鸡肉及乳鸽两款的商品页面。"
+  },
+  "pub_1619b59ac38136d47e72:225:5ffbf405:35ce5061": {
+    "category": "喂食与换粮",
+    "title": "喂食与换粮建议",
+    "text": "体重2–3kg=41–56g/天，4–5kg=69–82，6–7kg=94–106，8–10kg=117–138。推荐喂量仅供参考，按猫咪年龄、活动量、健康状况和环境调整。其他食物换到本品请用7天逐渐换食，以避免突然换食造成胃肠不适；第1/3/5/7天新粮分别10%/40%/70%/100%（旧粮为余量）。",
+    "scope": "适用于本款；按猫咪情况调整。"
+  },
+  "pub_9da1073f235458737504:238:db2c8726:f426fb52": {
+    "category": "喂食与换粮",
+    "title": "喂食与换粮建议",
+    "text": "体重2–3kg=39–61g/天，4–5kg=70–80，6–7kg=59–66，8–10kg=73–86（原图确如此，不按递增趋势修改）。推荐喂量仅供参考，按猫咪年龄、活动量、健康状况和环境调整。其他食物换到本品请用7天逐渐换食，以避免突然换食造成胃肠不适；第1/3/5/7天新粮分别10%/40%/70%/100%（旧粮为余量）。",
+    "scope": "适用于本款；按猫咪情况调整。"
+  },
+  "pub_49bfce67cb92805be42d:224:e1042977:dd92eaab": {
+    "category": "喂食与换粮",
+    "title": "喂食与换粮建议",
+    "text": "体重2–3kg=36–49g/天，4–5kg=61–72，6–7kg=83–93，8–10kg=103–122。推荐喂量仅供参考，按猫咪年龄、活动量、健康状况和环境调整。其他食物换到本品请用7天逐渐换食，以避免突然换食造成胃肠不适；第1/3/5/7天新粮分别10%/40%/70%/100%（旧粮为余量）。",
+    "scope": "适用于本款；按猫咪情况调整。"
+  },
+  "pub_dec78fbc475e44fb6439:223:2738be3a:40c045be": {
+    "category": "喂食与换粮",
+    "title": "喂食与换粮建议",
+    "text": "体重2–3kg=25–37g/天，4–5kg=45–65，6–7kg=74–86，8–10kg=98–123。推荐喂量仅供参考，按猫咪年龄、活动量、健康状况和环境调整。其他食物换到本品请用7天逐渐换食，以避免突然换食造成胃肠不适；第1/3/5/7天新粮分别10%/40%/70%/100%（旧粮为余量）。",
+    "scope": "适用于本款；按猫咪情况调整。"
+  },
+  "pub_5e5a0c0d9e1c6dc0dba7:203:f7dc8218:2bcb902c": {
+    "coveredField": "additives_raw",
+    "coveredFingerprint": "343:52d0cfdc:ef84f858"
+  },
+  "pub_7d42b85a9897b4098d45:203:1313d285:9b516061": {
+    "coveredField": "additives_raw",
+    "coveredFingerprint": "343:52d0cfdc:ef84f858"
+  },
+  "pub_f085a5f42e791199ea12:265:14e72c17:bd48400b": {
+    "coveredField": "traceability_raw",
+    "coveredFingerprint": "122:bb86700d:26dd59b9"
+  }
+};});
+
+;
+(function(root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.PetFoodSupplement = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this, function() {
+  'use strict';
+  const keys = ['类别','标题','原文','出处','适用范围','目标板块'];
+  const internalSupplement = row => /(?:查证结论|独立链接.*实测|工厂与出处|厂名依据|网络检索补入|字段出处|核验记录|页面实测|生产关系整改|建行与补采依据|身份与映射|工厂检索记录|工厂分层|保证值版本判定|版本定案记录|归属核验经过|回填条件|历史报价|价格快照|旧表纠错|串位纠正|微字边界|蓝袋子海辰款原文与菌量口径|蓝袋子福智款原文与氨基酸谱|金边款配方原文与全项保证值|检测项目数量展示|WarmData解码的页面论述)/.test((row['类别']||'')+' '+(row['标题']||''));
+  const consumerSummaries = {
+    'SC安全流程专利及检测查询展示': {
+      title: '安全检测与批次查询',
+      text: '详情页介绍安全生产流程专利、16道安全检测及按包装批号查询报告的入口；证书适用范围和各批次结果未独立核实。'
+    },
+    'RC野生捕捞鱼粗脂肪：选粮图≥14%与配料表保证值≥15%并存': {
+      title: '粗脂肪标示存在两种数值',
+      text: '同一商品页的选粮信息标注粗脂肪≥14%，成分分析保证值标注≥15%。页面未说明差异对应的包装版本；当前详情按成分分析保证值列示，购买时以实际包装标示为准。',
+      scope: '仅RC野生捕捞鱼款。'
+    },
+    '鲁饲证号换发说明': {
+      title: '生产许可证号变更说明',
+      text: '商品页说明：2026年5月8日前生产的包装标示2024（15046），当日及之后标示2026（15046）；页面称证号变更不影响产品质量。',
+      scope: '该商品页展示的系列信息，具体批次以包装标示为准。'
+    },
+    '联合研究院及团队页面资料': {
+      title: '江南大学合作研究团队',
+      text: '页面展示江南大学—麦富迪犬猫天性营养创新研究院，并介绍江南大学食品学院、宠物食品研究院的研究人员及体外仿生消化研究。属于品牌合作背景，不代表鸡肉、鸽肉两款分别完成对应研究。',
+      scope: '原生鲜肉系列鸡肉、鸽肉两款页面共用。'
+    },
+    '五大联合实验室页面名单': {
+      title: '品牌合作研究平台',
+      text: '页面列示南京农业大学标识的BARF霸弗犬猫食谱产业研究院、乖宝×华大科技联合实验室、乖宝×聊城大学宠物肠道微生态研究联合实验室、江南大学—麦富迪研究院及山东省绿色营养宠物食品工程实验室。属于品牌/集团合作背景，不代表本款由这些平台分别检测或研发。',
+      scope: '品牌/集团层面的页面展示。'
+    }
+  };
+  const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  function entries(product) {
+    const raw = product?.productSupplement ?? product?.sourceNotes?.notes?.['补充信息'] ?? [];
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    return raw.filter(x => x && typeof x === 'object' && typeof x['原文'] === 'string' && x['原文'].trim()).map(x =>
+      Object.fromEntries(keys.map(k => [k, typeof x[k] === 'string' ? x[k] : '']))
+    ).filter(x => {
+      const key = JSON.stringify([x['类别'],x['标题'],x['原文'],x['适用范围'],x['目标板块']]);
+      if (seen.has(key)) return false;
+      seen.add(key); return true;
+    });
+  }
+  function publicSource(value) {
+    const text = String(value ?? '');
+    return /file:\/\/|\/(?:Users|home|private|tmp|Volumes)\/|[A-Za-z]:[\\/]|\.(?:xlsx?|sqlite3?|db)\b|来源资料\/|原始采集\/|99-过程文件\//i.test(text)
+      ? '商品详情页' : text;
+  }
+  function reviewed(row, product) {
+    const copy = globalThis.PFDSProductCopy || (typeof require === 'function' ? require('./product-copy.js') : null);
+    const index = globalThis.PFDSSupplementReviewed || (typeof require === 'function' ? require('./supplement-reviewed.js') : {});
+    return copy?.fingerprint && product?.skuId ? index[product.skuId + ':' + copy.fingerprint(row['原文'])] : null;
+  }
+  function groupItems(product) {
+    const rows = entries(product).filter(x => !internalSupplement(x) && !/^价格\s/.test(x['类别']||''));
+    const groups = new Map();
+    for (const row of rows) {
+      // These full tables already appear in the product's ingredient, additive and
+      // guarantee fields. Keep the source record but avoid repeating it in detail.
+      if (product?.skuId === 'pub_84a9666743ddf4120c8d' && ['九项保证值原文与干物质口径','三株益生菌带添加量、功能性成分蛋白酶','夹心段为 100% 鲜鸡肉冻干松'].includes(row['标题'])) continue;
+      if (product?.skuId === 'pub_23f3f78e5e2267eb37a9' && ['九项保证值原文与干物质口径','干粮段的「肉类及其制品」是汇总括号，不是品牌','两段各自列添加剂，菌量仅干粮段标注'].includes(row['标题'])) continue;
+      const decision = reviewed(row, product);
+      const copy = globalThis.PFDSProductCopy || (typeof require === 'function' ? require('./product-copy.js') : null);
+      if (decision?.coveredField && copy?.fingerprint(product?.details?.[decision.coveredField]) === decision.coveredFingerprint) continue;
+      const category = reviewed(row, product)?.category || categoryName(row);
+      if (!groups.has(category)) groups.set(category, []);
+      groups.get(category).push(row);
+    }
+    return groups;
+  }
+  function body(product, category) {
+    const rows = groupItems(product).get(category) || [];
+    const readable=v=>globalThis.PFDSDisplay?.prose(v)??globalThis.PFDSCleaning?.consumerText(v)??v;
+    const stale = (product?.productSupplementState ?? product?.sourceNotes?.state) === 'stale';
+    const content = rows.map(row => {
+      const adopted = reviewed(row, product);
+      let raw = adopted?.text || row['原文'];
+      const title = adopted?.title || row['标题'];
+      const scope = adopted?.scope || row['适用范围'];
+      return '<div class="supplement-item"><h4>'+escape(readable(title||category))+'</h4><p>'+escape(readable(raw))+'</p>'+(scope?'<p class="reading-note">适用范围：'+escape(readable(scope))+'</p>':'')+'</div>';
+    }).join('');
+    return content && stale ? '<p class="reading-note">以下补充资料对应此前记录，当前配方尚未重新核对。</p>'+content : content;
+  }
+  function render(product) {
+    return [...groupItems(product).keys()].map(category => '<section class="detail-section reading-section reading-supplement"><h3>'+escape(category)+'</h3>'+body(product,category)+'</section>').join('');
+  }
+  function categoryName(row){
+    const v=(row['类别']||'')+' '+(row['标题']||'');
+    if(row['类别']==='工艺与调研展示')return '配方卖点与功能声称';
+    if(row['类别']==='工艺与包装')return '工艺与颗粒';
+    if(/冲突|版本|保证值|菌数口径|能量与比较/.test(v))return '适用范围与资料差异';
+    if(/原料用途声称|原料作用声称|配方声称|原料与营养声称|原料与专利声称|产品卖点|产品声称|页面主张|页面营养论述|四重关节呵护因子/.test(v))return '配方卖点与功能声称';
+    if(/检测|消化率|新鲜|研究|实验|科研|研发|品控|认证/.test(v))return '检测与研究摘要';
+    if(/保存|包装|规格|保鲜/.test(v))return '包装与保存';
+    if(/喂|换粮|食用|使用|适用|提醒/.test(v))return '喂食与换粮';
+    if(/工艺|颗粒|外观|形态/.test(v))return '工艺与颗粒';
+    if(/工厂|供应商|来源|溯源|追溯/.test(v))return '原料来源与生产';
+    if(/品牌|市场/.test(v))return '品牌与市场资料';
+    if (/配方|原料|菌量|添加剂|投料/.test(v)) return '配方与原料';
+    return '其他产品资料';
+  }
+  // Fixed-detail template consumes only explicit editorial placement. Old
+  // unclassified records stay in the master for later review, never guessed.
+  function fixedGroups(product) {
+    const sections = new Set(['基本信息与定位','规格与参考价','营养成分与保证值','配料与添加剂','产品特点与工艺','检测与研究摘要','生产与原料来源','使用与保存']);
+    // Exact legacy category labels are the only automatic fallback for old
+    // records. Do not infer a panel from title or body keywords: those are
+    // often mixed claims, process notes, or internal review trails.
+    const legacySections = {
+      '基本信息与定位':'基本信息与定位', '规格与参考价':'规格与参考价',
+      '营养成分与保证值':'营养成分与保证值', '配料与添加剂':'配料与添加剂',
+      '产品特点与工艺':'产品特点与工艺', '检测与研究摘要':'检测与研究摘要',
+      '生产与原料来源':'生产与原料来源', '使用与保存':'使用与保存',
+      '适用阶段':'基本信息与定位', '品牌与市场资料':'基本信息与定位',
+      '规格与包装':'规格与参考价', '保证值口径':'营养成分与保证值',
+      '配方与保证值':'营养成分与保证值',
+      '动物性蛋白与能量（包装实拍 009.jpg）':'营养成分与保证值',
+      '配方结构':'配料与添加剂', '配方与原料':'配料与添加剂',
+      '配方与投料量':'配料与添加剂', '原料结构':'配料与添加剂',
+      '配方':'配料与添加剂', '营养添加剂':'配料与添加剂',
+      '添加剂与菌量':'配料与添加剂', '添加物与菌量':'配料与添加剂',
+      '酶与菌株':'配料与添加剂',
+      '产品卖点':'产品特点与工艺', '产品声称':'产品特点与工艺',
+      '页面主张':'产品特点与工艺', '页面卖点/声称':'产品特点与工艺',
+      '页面营养论述':'产品特点与工艺', '配方声称':'产品特点与工艺',
+      '配方与原料声称':'产品特点与工艺', '原料用途声称':'产品特点与工艺',
+      '原料作用声称':'产品特点与工艺', '原料与营养声称':'产品特点与工艺',
+      '原料与专利声称':'产品特点与工艺', '原料与产品声称':'产品特点与工艺',
+      '原料投料声称':'产品特点与工艺', '工艺与原料声称':'产品特点与工艺',
+      '工艺与卖点':'产品特点与工艺', '工艺与颗粒':'产品特点与工艺',
+      '工艺与包装':'产品特点与工艺', '工艺':'产品特点与工艺',
+      '配方与工艺原话':'产品特点与工艺', '颗粒与形态':'产品特点与工艺',
+      '颗粒':'产品特点与工艺', '产品外观说明':'产品特点与工艺',
+      '保鲜与配方声称':'产品特点与工艺', '菌数口径':'产品特点与工艺',
+      '工艺与调研展示':'检测与研究摘要', '检测摘要':'检测与研究摘要',
+      '关键检测摘要':'检测与研究摘要', '研究与试喂摘要':'检测与研究摘要',
+      '品牌科研补充':'检测与研究摘要', '品牌研发展示':'检测与研究摘要',
+      '研发与品控声称':'检测与研究摘要', '品控与认证声称':'检测与研究摘要',
+      '原料实验与范围':'检测与研究摘要', '研究展示与卖点':'检测与研究摘要',
+      '原料来源与生产':'生产与原料来源', '生产资料':'生产与原料来源',
+      '工厂与许可证':'生产与原料来源', '原料溯源':'生产与原料来源',
+      '质量与追溯说明':'生产与原料来源', '供应商范围':'生产与原料来源',
+      '原料来源声称':'生产与原料来源',
+      '包装与保存':'使用与保存', '保存与包装':'使用与保存',
+      '保存':'使用与保存', '包装':'使用与保存', '包装说明':'使用与保存',
+      '包装与使用':'使用与保存', '使用注意':'使用与保存',
+      '适用提醒':'使用与保存', '适用与不适用说明':'使用与保存',
+      '适用与使用说明':'使用与保存'
+    };
+    // An explicit panel wins, then a SKU+source-text reviewed decision, then
+    // the exact legacy label. Feeding amounts and transition
+    // instructions have no automatic mapping and remain available in the master.
+    const reviewedSections = {
+      '原料来源与生产':'生产与原料来源', '生产资料':'生产与原料来源',
+      '配方卖点与功能声称':'产品特点与工艺',
+      '包装与保存':'使用与保存', '品牌与市场资料':'基本信息与定位',
+      '适用阶段':'基本信息与定位', '产品外观说明':'产品特点与工艺',
+      '检测与研究摘要':'检测与研究摘要', '检测摘要':'检测与研究摘要',
+      '关键检测摘要':'检测与研究摘要', '研究与试喂摘要':'检测与研究摘要',
+      '品牌科研补充':'检测与研究摘要', '品牌研发展示':'检测与研究摘要',
+      '研发与品控声称':'检测与研究摘要', '品控与认证声称':'检测与研究摘要'
+    };
+    const groups = {};
+    if ((product?.productSupplementState ?? product?.sourceNotes?.state) === 'stale') return groups;
+    const seen = new Set();
+    const copy = globalThis.PFDSProductCopy || (typeof require === 'function' ? require('./product-copy.js') : null);
+    for (const row of entries(product)) {
+      if (internalSupplement(row) || /^价格\s/.test(row['类别']||'')) continue;
+      const decision = reviewed(row, product);
+      if (decision?.coveredField && copy?.fingerprint(product?.details?.[decision.coveredField]) === decision.coveredFingerprint) continue;
+      const target = row['目标板块'] || reviewedSections[decision?.category] || legacySections[row['类别']];
+      if (!sections.has(target)) continue;
+      const summary = consumerSummaries[row['标题']];
+      const item = {title: summary?.title || decision?.title || row['标题'], text: summary?.text || decision?.text || row['原文'], scope: decision?.scope || summary?.scope || row['适用范围'], source: row['出处']};
+      const key = JSON.stringify([target, item.text, item.scope]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      (groups[target] ||= []).push(item);
+    }
+    return groups;
+  }
+  return {entries, render, groupItems, body, publicSource,categoryName,fixedGroups};
+});
+
+;
+/* One shared structure for both catalog views. Content is supplied by the
+ * caller from explicit master fields and already classified supplements. */
+(function(root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.PetFoodDetailTemplate = factory();
+})(typeof globalThis !== 'undefined' ? globalThis : this, function() {
+  'use strict';
+  const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const show = value => value == null || String(value).trim() === '' ? '—' : String(value);
+  const listValue = (items, notes = []) => ({__detailList:true, items, notes});
+  const fieldValue = value => value && value.__detailList
+    ? '<ul class="reading-value-list reading-guaranteed-values">' + value.items.map(item => '<li>' + escape(item) + '</li>').join('') + '</ul>' +
+      value.notes.map(note => '<p class="reading-note">' + escape(note) + '</p>').join('')
+    : escape(show(value));
+  const fields = entries => '<dl class="reading-fields">' + entries.flatMap(([name, value]) => {
+    if (!value || !value.__detailList) return ['<div><dt>' + escape(name) + '</dt><dd>' + fieldValue(value) + '</dd></div>'];
+    const rows = value.items.map(item => {
+      const match = String(item).match(/^\s*(.+?)\s*((?:≥|≤|>|<|＝|=|不低于|不高于|约)\s*\d.*)$/) ||
+        String(item).match(/^\s*((?:代谢能|卡路里含量)(?:\s*[（(][^）)]*[）)])?)\s*(\d.*)$/);
+      return match
+        ? '<div><dt>' + escape(match[1]) + '</dt><dd>' + escape(match[2]) + '</dd></div>'
+        : '<div class="reading-list-note"><dt>' + escape(name) + '</dt><dd>' + escape(item) + '</dd></div>';
+    });
+    rows.push(...value.notes.map(note => '<div class="reading-list-note"><dt>说明</dt><dd>' + escape(note) + '</dd></div>'));
+    return rows;
+  }).join('') + '</dl>';
+  const section = (title, body) => '<section class="detail-section reading-section"><h3>' + escape(title) + '</h3>' + body + '</section>';
+  const block = (label, value) => '<div class="detail-text-block"><h4>' + escape(label) + '</h4><p>' + escape(show(value)) + '</p></div>';
+  const optionalBlock = (label, value) => value == null || String(value).trim() === '' ? '' : block(label, value);
+  const listBlock = (label, items, note = '') => !items?.length ? '' : '<div class="detail-text-block"><h4>' + escape(label) + '</h4>' +
+    '<ul class="reading-value-list">' + items.map(item => '<li>' + escape(item) + '</li>').join('') + '</ul>' +
+    (note ? '<p class="reading-note">' + escape(note) + '</p>' : '') + '</div>';
+  const evidencePattern = /(?:消化率|新鲜度|挥发性盐基氮|TVBN|过氧化值|漏油率|喂养(?:实验|试验)|饲喂(?:实验|试验)|采食率|体重(?:平均)?(?:增加|提高)|掉毛量|毛发.{0,8}(?:测试|实测)|软便率|菌群.{0,8}(?:变化|检测))/i;
+  function clauses(value) { return String(value || '').split(/[;；\n]+/).map(x => x.trim()).filter(Boolean); }
+  function uniqueEvidence(features, references) {
+    const referenceClauses = new Set(references.flatMap(clauses).map(value => value.normalize('NFKC').replace(/\s+/g, '')));
+    if (!features || !referenceClauses.size) return features;
+    // Remove only an exact repeated clause. Shared numbers alone are not enough:
+    // otherwise a digestibility result can hide unrelated claims in the same sentence.
+    return clauses(features).filter(part => !referenceClauses.has(part.normalize('NFKC').replace(/\s+/g, ''))).join('；');
+  }
+  const digestLabelSource = '(?:胃蛋白酶(?:粗蛋白质?)?|全肠道(?:粗蛋白质?)?|(?:粗蛋白(?:质)?|干物质)表观|整体|表观(?:蛋白(?:质)?|脂肪|碳水(?:化合物)?)|动物性蛋白(?:质)?|粗蛋白(?:质)?|蛋白(?:质)?|脂肪|碳水(?:化合物)?|高)?消化率';
+  const rateSource = '(?:(?:不低于|超过|超|高于|约|≥|≤|>|<|≈)\\s*)?\\d+(?:\\.\\d+)?\\s*[%％](?:以上|以下|左右|\\+)?';
+  function removeDigestibilityValues(text) {
+    const attribution = '(?:(?:页面|品牌|商家)(?:原文)?(?:声称|称|显示|标注|提及)?\\s*)?';
+    const after = new RegExp(attribution + digestLabelSource + '\\s*(?:(?:为|约为|达到|达|约|是)\\s*)?' + rateSource +
+      '(?:\\s*[（(](?:标注方法|检测方法|检测机构|数据来源于)[^）)]*[）)])?' +
+      '(?:\\s*[，,、](?=(?:帮助|有助于|支持|促进|减少|改善|提升|增强|降低)))?', 'gi');
+    const before = new RegExp(attribution + rateSource + '\\s*(?:的\\s*)?' + digestLabelSource, 'gi');
+    return String(text || '').replace(after, '').replace(before, '')
+      // Digestibility figures move to the typed text list. Keep the patent fact
+      // readable even when a stage word was embedded before the removed metric.
+      .replace(/双专利(?:肽分子)?\s*[（(]([^）)]*)[）)]\s*称(?:幼猫|成猫)?/g, '页面列有$1相关专利')
+      .replace(/[“"「『]\s*[”"」』]/g, '').replace(/\s*[，,、;；]+\s*[，,、;；]+\s*/g, '；')
+      .replace(/[（(][^）)]*(?:已填入对应指标列|见对应指标列)[^）)]*[）)]/g, '')
+      .replace(/(\))称(?=；|。|$)/g, '$1').replace(/以上均为页面宣传[,，]非独立验证[。.]?/g, '页面资料展示，未独立核实。')
+      .replace(/上述为分营养素表观消化率[,，]不是整粮全肠道消化率[。.]?/g, '')
+      .replace(/^[，,、;；:：\s]+|[，,、;；:：\s]+$/g, '').trim();
+  }
+  function rateToken(value) {
+    const match = String(value || '').normalize('NFKC').match(/(?:(不低于|超过|超|高于|约|≥|≤|>|<|≈)\s*)?(\d+(?:\.\d+)?)\s*%/);
+    return match ? {sign:match[1] || '', value:Number(match[2])} : null;
+  }
+  function structuredPercent(raw) {
+    const text = String(raw || '').normalize('NFKC');
+    const match = text.match(/^\s*(>=|<=|[≥≤<>≈=])?\s*(\d+(?:\.\d+)?)\s*(%|％)?/);
+    if (!match) return null;
+    let value = Number(match[2]);
+    if (!match[3] && value <= 1) value *= 100;
+    const sign = {'>=':'≥','<=':'≤'}[match[1]] || match[1] || '';
+    return {sign, value};
+  }
+  function textDigestibility(p) {
+    const d = p.details || {}, found = new Map();
+    const labelPattern = /胃蛋白酶(?:粗蛋白质?)?消化率|全肠道(?:粗蛋白质?)?消化率|(?:粗蛋白(?:质)?|干物质)表观消化率|整体消化率|表观(?:蛋白(?:质)?|脂肪|碳水(?:化合物)?)消化率|动物性蛋白(?:质)?消化率|粗蛋白(?:质)?消化率|蛋白(?:质)?消化率|脂肪消化率|碳水(?:化合物)?消化率|高消化率|消化率/giu;
+    const numberPattern = /(?:(?:不低于|超过|超|高于|约|≥|≤|>|<|≈)\s*)?\d+(?:\.\d+)?\s*[%％](?:以上|以下|左右|\+)?/u;
+    const sameAsDedicated = (label, token) => {
+      const raw = /胃蛋白酶/.test(label) ? d.pepsin_digestibility_raw : /全肠道/.test(label) ? d.total_tract_digestibility_raw : null;
+      if (!raw) return false;
+      const current = structuredPercent(raw), expected = rateToken(token);
+      return !!current && !!expected && current.sign === expected.sign && Math.abs(current.value - expected.value) < 0.0001;
+    };
+    for (const source of [d.marketing_claims_raw, d.brand_endorsement_raw, d.feeding_study_raw]) {
+      const text = String(source || '').normalize('NFKC');
+      for (const match of text.matchAll(labelPattern)) {
+        const start = match.index, end = start + match[0].length;
+        const before = text.slice(Math.max(0, start - 28), start);
+        const after = text.slice(end, end + 30);
+        const previous = before.match(new RegExp(numberPattern.source + '\\s*(?:的\\s*)?$','u'))?.[0]?.trim();
+        const next = after.match(new RegExp('^(?:(?:为|约为|达到|达|约|是)\\s*)?' + numberPattern.source,'u'))?.[0]?.trim();
+        const token = next || previous;
+        if (!token || sameAsDedicated(match[0], token)) continue;
+        let label = match[0];
+        if (/高消化率|^(?:消化率)$/.test(label)) label = '页面未注明类型的消化率';
+        else if (/整体消化率/.test(label)) label = '整体消化率（页面原文）';
+        else if (/全肠道/.test(label)) label = '全肠道消化率（页面文字）';
+        else if (/胃蛋白酶/.test(label)) label = '胃蛋白酶消化率（页面文字）';
+        const item = label + ' ' + token.replace(/\s+/g, '').replace(/％/g, '%');
+        found.set(item.normalize('NFKC').replace(/\s+/g, ''), item);
+      }
+    }
+    return [...found.values()];
+  }
+  function guaranteedValues(p, display, sorting) {
+    let raw = String(p.details?.other_guaranteed_analysis_raw || '');
+    const explicitBasis = raw.match(/(?:除水分外\s*[,，]?\s*)?(?:以干物质计|以原物质计)/i)?.[0] || '';
+    // The basis is useful; figure numbers and editorial notes about where a
+    // heading appeared are not. Keep the basis as a short note when the
+    // structured nutrition-basis field is unavailable.
+    raw = raw
+      .replace(/(?:[;；。]\s*)?(?:包装背面)?(?:(?:产品成分分析)?保证值(?:表头|表题)(?:原文)?|表头(?:原文)?|表题(?:原文)?)[^;；。]*/gi, '')
+      .replace(/(?:[;；。]\s*)?(?:页面)?产品信息卡[^;；。]*(?:未单独标|未标)(?:注)?(?:基准|口径)[^;；。]*/gi, '')
+      .replace(/(?:[;；。]\s*)?(?:(?:资料中|本页|页面)未标[^;；。]*口径|水分按原图原样列示[^;；。]*未自行换算)[^;；。]*/gi, '')
+      .replace(/[（(]\s*(?:除水分外\s*[,，]?\s*)?(?:以干物质计|以原物质计)\s*[）)]/gi, '')
+      .replace(/[;；。\s]+$/g, '');
+    // Report prose may follow the guarantee table after a full stop as well as
+    // a semicolon. Keep the guarantee values and drop the sample/report block.
+    const reportStart = raw.search(/(?:^|[;；。])\s*(?:检测\s*[（(]|(?:第三方检测|实验室检测|报告编号|样品编号|Lab Number|委托方|采样日期|收样日期)\b)/i);
+    if (reportStart >= 0) raw = raw.slice(0, reportStart).replace(/[;；。\s]+$/g, '');
+    const values = [], notes = [];
+    const structuredBasis = p.analysisInputState === 'current' && p.analysisInputs?.nutritionBasis;
+    const readableLabels = [
+      '粗蛋白质?', '粗脂肪', '粗灰分', '粗纤维', '水分', '钙', '总磷', '镁', '牛磺酸', '水溶性氯化物',
+      '赖氨酸', '苯丙氨酸', '丙氨酸', '甘氨酸', '谷氨酸', '精氨酸', '酪氨酸', '亮氨酸', '脯氨酸',
+      '丝氨酸', '苏氨酸', '天门冬氨酸', '缬氨酸', '异亮氨酸', '组氨酸', '蛋氨酸', '胱氨酸', '色氨酸',
+      '维生素B1', '胆碱'
+    ];
+    const nutrientLabels = [...new Set([...readableLabels, ...(sorting?.definitions || [])
+      .filter(definition => definition.aliases)
+      .flatMap(definition => String(definition.aliases).split('|'))])].sort((a, b) => b.length - a.length);
+    const nutrientPattern = nutrientLabels.join('|');
+    const nutrientStart = new RegExp('^(?:' + nutrientPattern + ')', 'i');
+    const listParts = clauses(raw).flatMap(clause => {
+      const normalized = clause.replace(/(?:氨基酸谱|氨基酸分析)\s*[:：]\s*/g, '');
+      // Many labels use Chinese commas or 顿号 instead of semicolons. Split only
+      // when the next token is a known nutrient, leaving parenthetical notes intact.
+      return normalized.split(new RegExp('[，,、](?=(?:' + nutrientPattern + '))', 'i'));
+    });
+    for (let part of listParts) {
+      part = part.replace(/^(?:其他)?保证值[:：]\s*/,'').trim();
+      part = display.prose(part);
+      if (!part) continue;
+      if (nutrientStart.test(part) && /^粗蛋白质?\s*[≥≤<>＝=]?\s*\d/i.test(part) && p.details?.protein_raw &&
+          new RegExp('^粗蛋白质?\\s*[≥≤<>＝=]?\\s*' + String(p.details.protein_raw).replace(/[^\d.]/g, '') + '(?:%|％)?(?:$|[（(])', 'i').test(part)) continue;
+      if (nutrientStart.test(part) && /^粗脂肪\s*[≥≤<>＝=]?\s*\d/i.test(part) && p.details?.fat_raw &&
+          new RegExp('^粗脂肪\\s*[≥≤<>＝=]?\\s*' + String(p.details.fat_raw).replace(/[^\d.]/g, '') + '(?:%|％)?(?:$|[（(])', 'i').test(part)) continue;
+      if (/(?:表头|以干物质计|除水分外|未标基准|页面产品信息卡|以原物质计|不作为整粮保证值|未显示最终混合整粮)/i.test(part) && !/[≥≤<>＝=]\s*\d/.test(part)) notes.push(part);
+      else values.push(part);
+    }
+    if (explicitBasis && !structuredBasis && !notes.some(note => /(?:以干物质计|以原物质计)/.test(note)))
+      notes.unshift('页面保证值表标注：' + explicitBasis.replace(/\s+/g, ''));
+    return listValue(values, notes);
+  }
+  function researchCapability(p, value, display) {
+    const raw = String(p.details?.rd_capability_raw || '');
+    // The master has already classified this field. Requiring a second set of
+    // keywords drops valid laboratory names and "技术支持 / 联合研制" statements.
+    // Suppress only empty collection-status clauses, not named facts followed
+    // by a qualification about what the source does not disclose.
+    const positive = clauses(value('rd_capability_raw')).filter(part =>
+      !/^(?:未披露|待补|待核|未取得|未独立取得|未升级)/i.test(part));
+    const clean = positive.map(part => part
+      .replace(/^(?:详情页|页面|品牌页|产品页)(?:另)?(?:展示|显示|称|提及)\s*/i, '')
+      .replace(/^[“「『"]|[”」』"]$/g, '').trim()).filter(Boolean);
+    // Some product-specific research claims are stored in the existing
+    // brand-endorsement field. Surface only explicit page statements that
+    // name a research institution and a collaboration; generic brand/group
+    // partners stay on the linked brand profile.
+    const pageResearch = clauses(p.details?.brand_endorsement_raw || '').filter(part =>
+      /(?:页面另称|商品页(?:面)?(?:另)?称|产品页(?:面)?(?:另)?称|本款(?:详情)?(?:页面)?(?:另)?(?:称|提及|展示)|本产品(?:详情)?(?:页面)?(?:另)?(?:称|提及|展示))/i.test(part) &&
+      /(?:大学|学院|研究院|科研团队|研究团队)/i.test(part) &&
+      /(?:共研|共创|合作|联合研究|联合研发|共同研发)/i.test(part));
+    for (const part of pageResearch) {
+      const statement = display.prose(part)
+        .replace(/^(?:页面|商品页(?:面)?|产品页(?:面)?|品牌)(?:另)?(?:称|提及|展示|显示)\s*/i, '')
+        .trim();
+      if (statement && !clean.some(item => item.includes(statement) || statement.includes(item))) {
+        clean.push('详情页提到' + statement + '（具体合作内容及研究结果未独立核实）');
+      }
+    }
+    const caveat = /(?:页面宣传|页面展示|未独立取得|未升级为独立喂养实验|未独立核实)/i.test(raw)
+      ? '（页面声称，未独立核实）' : '';
+    return clean.length ? clean.join('；') + caveat : '';
+  }
+  function consumerFactoryDetails(value, product) {
+    return clauses(value('factory_import_raw')).filter(part =>
+      !(product.skuId === 'pub_5ee1f2d3c24e6d7b07d2' && /生产厂家\s*[:：]\s*泰安希望宠物食品有限公司/.test(part) &&
+        /泰安泰宠宠物食品有限公司/.test(product.details?.factory_name_raw || '')) &&
+      !/(?:不据此判断|不作为成品工厂依据|不等同成品生产方|按页面性质保留)/i.test(part) &&
+      !(/(?:见包装|见背标|待包装|待背标|待核|待确认|未显示|未形成|未披露|未取得)/i.test(part) &&
+        /(?:生产|厂|地址|许可证|SC号|登记企业|企业全称)/i.test(part)))
+      .join('；');
+  }
+  function conciseResearchText(text) {
+    return String(text || '')
+      .replace(/静置24小时的漏油率展示约([\d.]+)%[,，]对照约([\d.]+)%[,，]?属于(?:页面)?的?比较/g, '静置24小时后，漏油率约$1%，页面对照值约$2%')
+      .replace(/(?:页面|本页|详情页)?(?:展示|显示|引用|提供)?\s*(?:(?:CTI|华测(?:检测)?|SGS|CNAS|Midwest Laboratories)\s*)?(?:第三方)?(?:检测|检验)?报告(?:\s*[（(][^）)]{0,180}[）)])?/gi, '')
+      .replace(/(?:报告编号|检测报告编号|报告号|编号)\s*[:：]?\s*[A-Z0-9][A-Z0-9./-]+/gi, '')
+      .replace(/(?:样品编号|Lab Number|采样日期|收样日期|报告日期|委托方|产品代码)\s*[:：]?\s*[^;；。]*?(?=[;；。]|$)/gi, '')
+      .replace(/(?:CTI|CNAS)\b/gi, '').replace(/检测表第\d+项/g, '')
+      .replace(/(?:[,，;；]\s*)?(?:测定|检测)?方法\s*[:：]?\s*(?:GB\/T\s*\d{4,}(?:-\d+)?|AOAC\s*\d+(?:\.\d+)?)/gi, '')
+      .replace(/(?:GB\/T\s*\d{4,}(?:-\d+)?|AOAC\s*\d+(?:\.\d+)?)/gi, '').replace(/[（(]\s*[）)]/g, '')
+      .replace(/[（(][^）)]*(?:已填入对应指标列|见对应指标列)[^）)]*[）)]/g, '')
+      .replace(/(?:页面|本页|详情页)(?:另)?(?:展示|显示|注记|说明)/g, '')
+      .replace(/[,，;；]?\s*(?:展示|显示)的?(?:报告|截图|证据)[^，,。;；]*/g, '')
+      .replace(/[,，;；]\s*(?:并)?(?:展示|显示)的?(?:为|是)?[^，,。;；]*/g, '')
+      .replace(/(?:并)?(?:展示|显示)的?(?:报告|截图|证据)/g, '')
+      .replace(/^(?:并|另)\s*(?=[\p{L}\p{N}])/u, '')
+      .replace(/[，,]\s*(?:并\s*)?[，,]/g, '，')
+      .replace(/[;；]\s*[，,、]+/g, '；').replace(/[，,、;；:：\s]+$/g, '')
+      .replace(/[;；]\s*[;；]/g,'；').trim();
+  }
+  function researchSentences(value) {
+    return String(value || '').split(/[。！？!?\n]+/).flatMap(clauses);
+  }
+  function researchHighlights(p, value) {
+    const allParts = [value('marketing_claims_raw'), value('brand_endorsement_raw')]
+      .map(removeDigestibilityValues).flatMap(researchSentences);
+    const candidates = allParts.filter(part => evidencePattern.test(part) && /\d/.test(part));
+    const combined = candidates.map(part => {
+      const cleaned = conciseResearchText(part);
+      if (!cleaned || !evidencePattern.test(cleaned) || !/\d/.test(cleaned)) return '';
+      const numbers = [...part.matchAll(/\d+(?:\.\d+)?/g)].map(match => match[0]);
+      const related = allParts.filter(note => note !== part && /(?:批次|样品|检测|报告|日期)/.test(note) &&
+        (numbers.some(number => note.includes(number)) || /(?:不同批次|过往批次|样品范围|未绑定|口径不合并)/.test(note)));
+      const summary = conciseResearchText([cleaned, ...related].join('；'));
+      return summary ? '页面资料：' + summary : '';
+    });
+    const seen = new Set();
+    return combined.filter(text => {
+      if (!text || !evidencePattern.test(text) || !/\d/.test(text)) return false;
+      const key = text.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '');
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+  const supplements = (groups, name) => (groups?.[name] || []).map(item =>
+    '<div class="detail-text-block"><h4>' + escape(item.title || name) + '</h4><p>' + escape(show(item.text)) + '</p>' +
+    (item.scope ? '<p class="reading-note">适用范围：' + escape(item.scope) + '</p>' : '') + '</div>').join('');
+  function readableSupplements(product, display, supplement) {
+    const groups = supplement?.fixedGroups(product) || {};
+    const clean = value => display?.prose ? display.prose(value) : String(value ?? '').trim();
+    return Object.fromEntries(Object.entries(groups).map(([name, items]) => [name, items.map(item => ({
+      ...item, title: clean(item.title), text: clean(item.text), scope: clean(item.scope)
+    })).filter(item => item.title && item.text)]).filter(([, items]) => items.length));
+  }
+  function fromProduct(p, helpers) {
+    const {display, query, sorting, priceText, supplement} = helpers;
+    const d = p.details || {};
+    // Presentation overrides are still consumer copy: run them through the same
+    // cleanup as source prose so internal qualifiers and figure references do
+    // not bypass the display boundary.
+    const value = key => display.prose(Object.hasOwn(p.presentation?.fields || {}, key)
+      ? p.presentation.fields[key] : d[key]);
+    const metric = (key, name) => {
+      const current = p.analysisInputState === 'current' ? p.analysisInputs : null;
+      const comparator = key === 'protein_raw' ? current?.proteinComparator : key === 'fat_raw' ? current?.fatComparator : null;
+      // Charles uses the detail panel to read these two guarantee values as
+      // lower bounds. This fallback is display-only; explicit signs, ranges,
+      // and the list/filter data keep their own recorded representation.
+      const isSimpleGuarantee = /^(?:\d+(?:\.\d+)?\s*%?)$/.test(String(d[key] ?? '').trim());
+      const sign = {ge:'≥',le:'≤',eq:'='}[comparator] ||
+        ((key === 'protein_raw' || key === 'fat_raw') && isSimpleGuarantee ? '≥' : '');
+      const formatted = display.percentage(p, key, name ? sorting.ratioLimit(p, name) : sign);
+      if (key === 'pepsin_digestibility_raw' || key === 'total_tract_digestibility_raw') {
+        const raw = String(d[key] || '').normalize('NFKC');
+        const leading = raw.match(/^\s*(>=|<=|[≥≤<>≈=])?\s*(\d+(?:\.\d+)?)\s*(%|％)(?=\s*(?:[（(;；，,。]|$))/);
+        if (leading) return ({'>=':'≥','<=':'≤'}[leading[1]] || leading[1] || '') + Number(leading[2]) + '%';
+      }
+      const origin = name === 'animalIngredient' ? sorting.ratioSource?.(p, name) : '';
+      if (origin) {
+        const result = sorting.metric(p, name);
+        return result.value === null ? formatted : `${sorting.display(result)} · ${origin}`;
+      }
+      return formatted;
+    };
+    const basis = p.analysisInputState === 'current'
+      ? {dry_matter:'干物质（水分除外）',as_fed:'原物质'}[p.analysisInputs?.nutritionBasis] || '' : '';
+    const buttons = '<div class="reading-links"><button class="secondary-button" id="detail-brand-intel" type="button">品牌介绍 →</button>' +
+      (p.factoryProfileId ? '<button class="secondary-button" id="detail-factory-intel" type="button">工厂介绍 →</button>' : '') + '</div>';
+    return {
+      basic: [['系列',display.prose(display.series(p))],['口味／款式',display.prose(display.flavor(p))],['适用阶段',display.prose(display.stage(p))],
+        ['主粮工艺',p.process === '待核验' ? '' : display.prose(p.process)],['产品形态',display.prose(display.form(p))],
+        ['产品定位',value('brand_positioning_raw')],['市场表现',value('market_position_raw')]],
+      price: [['包装规格',display.specification(p)],['保质期',display.shelfLife(p)],['页面价格（元）',p.activeQuote?.total ?? display.pagePrice(p)],['参考价（元／斤）',priceText(p)],
+        ],
+      nutrition: [['粗蛋白',metric('protein_raw')],['粗脂肪',metric('fat_raw') || display.fatRange(p)],['营养标示基准',basis],['其他保证值',guaranteedValues(p, display, sorting)],
+        ['动物性原料占比',metric('animal_ingredient_ratio_raw','animalIngredient')],['动物性蛋白占比',metric('animal_protein_ratio_raw','animalProtein')],
+        ],
+      researchMetrics: [['全肠道粗蛋白质消化率',metric('total_tract_digestibility_raw')],['胃蛋白酶消化率',metric('pepsin_digestibility_raw')]],
+      textDigestibility:textDigestibility(p), study:value('feeding_study_raw'), researchHighlights:researchHighlights(p, value),
+      researchCapability:researchCapability(p, value, display),
+      ingredients:value('ingredients_raw'), additives:value('additives_raw'),
+      functions:query.functionValues(p).join(' / '),
+      features:uniqueEvidence(clauses(removeDigestibilityValues(value('marketing_claims_raw')))
+        .filter(part => !/(?:CTI|华测(?:检测)?|CNAS|检测报告|报告编号|样品编号|Lab Number)/i.test(part) &&
+          !(evidencePattern.test(part) && /\d/.test(part)))
+        .map(part => part.replace(/(?:页面标题\/详情图声称|页面宣称|页面声称)[:：]/g, '详情页提到：')
+          .replace(/\(页面声称\)/g, '（详情页宣传）')
+          .replace(/上述为对应系列页面声称[,，]?/g, '这些属于该系列的页面宣传，')
+          .replace(/同系列页面还称/g, '同系列详情页还提到')
+          .replace(/[（(]\s*(?:标注方法|检测方法|数据来源于)[^）)]*[）)]/g, ''))
+        .join('；').replace(/。；/g, '。').replace(/；\s*[。]/g, '。').replace(/；{2,}/g, '；'),
+        [value('feeding_study_raw'), d.pepsin_digestibility_raw, d.total_tract_digestibility_raw].filter(Boolean)),
+      process:value('process_claim_raw'),
+      production:[['生产方式',display.prose(query.productionMode(p))],['生产工厂',display.prose(query.factoryName(p))],['产地属性',display.prose(p.importStatus)]],
+      factoryDetails:consumerFactoryDetails(value, p), traceability:value('traceability_raw'), usage:'',
+      supplements:readableSupplements(p, display, supplement), links:buttons
+    };
+  }
+  function render(data) {
+    const d = data || {}, s = d.supplements || {};
+    const animalNames = new Set(['动物性原料占比', '动物性蛋白占比']);
+    const nutrition = d.nutrition || [];
+    const guaranteeFields = nutrition.filter(([name, value]) => !animalNames.has(name) && (name !== '营养标示基准' || String(value || '').trim()));
+    const animalFields = nutrition.filter(([name]) => animalNames.has(name));
+    const animalBlock = animalFields.length ? '<div class="reading-animal-metrics"><h4>动物性成分占比</h4>' + fields(animalFields) + '</div>' : '';
+    return [
+      section('基本信息与定位', fields(d.basic || [] ) + supplements(s, '基本信息与定位')),
+      section('规格与参考价', fields(d.price || []) + supplements(s, '规格与参考价')),
+      section('营养成分与保证值', fields(guaranteeFields) + supplements(s, '营养成分与保证值') + animalBlock),
+      section('配料与添加剂', block('配料', d.ingredients) + block('营养添加剂', d.additives) + supplements(s, '配料与添加剂')),
+      section('产品特点与工艺', optionalBlock('功能分类', d.functions) + optionalBlock('产品特点（品牌介绍）', d.features) + optionalBlock('工艺与颗粒', d.process) + supplements(s, '产品特点与工艺')),
+      section('检测与研究摘要', fields(d.researchMetrics || []) +
+        listBlock('页面文字提及的消化率', d.textDigestibility, '按页面原指标名列示；具体测定方法及适用范围以原资料为准。') +
+        optionalBlock('喂养与实证摘要', d.study) +
+        listBlock('检测与新鲜度摘要', d.researchHighlights) +
+        optionalBlock('研发与合作信息', d.researchCapability) + supplements(s, '检测与研究摘要')),
+      section('生产与原料来源', fields(d.production || []) + block('生产与进口资料', d.factoryDetails) + block('原料来源', d.traceability) + supplements(s, '生产与原料来源') + (d.links || '')),
+      section('使用与保存', block('使用与保存说明', d.usage) + supplements(s, '使用与保存'))
+    ].join('');
+  }
+  return {render,fromProduct};
+});
+
 ;
  (async () => {
   // $ 必须最先定义（D091 修复）：D090 曾在第 29 行调用 $，而 $ 到第 68 行才 const 声明，
@@ -3608,18 +6202,21 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
   // Recover a failed catalog dependency once, rather than rendering an empty dashboard.
   if (!window.PFDSCatalogScope) await new Promise((resolve,reject)=>{
     const script=document.createElement('script');
-    script.src='catalog-scope.js?v=internal-v0.6.37';
+    script.src='catalog-scope.js?v=internal-v0.6.49';
     script.onload=()=>window.PFDSCatalogScope ? resolve() : reject(new Error('产品范围模块未加载'));
     script.onerror=()=>reject(new Error('产品范围模块未加载，请刷新'));
     document.head.append(script);
   });
   document.body.dataset.pendingCatalog = String(pendingCatalog);
+  window.PFDSDisplay.prepare(data.products);
   const catalogProducts = () => window.PFDSCatalogScope.select(data.products, pendingCatalog);
   let products = catalogProducts();
   if (visitorMode) data = {...data,products};
   if (window.PetFoodBrandIntel) window.PetFoodBrandIntel.mount(data, window.PET_FOOD_FACTORY_DATA, window.PET_FOOD_BRAND_PROFILE_DATA);
   const pendingLink = $('pending-products-link');
-  pendingLink.href = pendingCatalog ? '?catalog=active' : '?catalog=pending';
+  const nextCatalog = new URLSearchParams(location.search);
+  nextCatalog.set('catalog', pendingCatalog ? 'active' : 'pending');
+  pendingLink.href = '?' + nextCatalog.toString();
   pendingLink.textContent = pendingCatalog ? '返回正式产品库' : '待补新品（' + window.PFDSCatalogScope.select(data.products,true).length + '）';
   // D089：品牌/工厂短口径注入（只读内存层；不写回 dashboard.json/Excel/db）。
   const factoryIntel = window.PetFoodFactoryIntel;
@@ -3644,6 +6241,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     }
   }
   const rebindAssoc = () => {
+    window.PFDSDisplay.prepare(data.products);
     products = catalogProducts();
     factoryAssoc = factoryIntel ? factoryIntel.association(data, factoryData) : { byFactoryName: new Map() };
     enrichProducts(products);
@@ -3684,12 +6282,31 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
   selectionBar.append($('open-compare'));
   $('management-tools').append($('select-page'));
   const esc = (value) => String(value ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
-  const shown = (value, suffix = '') => value === null || value === undefined || value === '' ? '待核验' : `${value}${suffix}`;
+  const shown = (value, suffix = '') => value === null || value === undefined || value === '' ? '未收录' : `${value}${suffix}`;
   const previewValue = value => value === null || value === undefined || value === '' ? '空白' : String(value);
   const numberShown = (value, suffix = '') => value === null || value === undefined || value === ''
-    ? '待核验'
+    ? '未收录'
     : `${new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(Number(value))}${suffix}`;
-  const readableProductName = p => PFDSCleaning.productName(p.product, p.brand);
+  const readableProductName = p => PFDSDisplay.title(p);
+  // D124（2026-10-19，Charles：系列名应该排在产品名前面，如「奶弗」应更靠上）
+  // 系列是身份四元组的第一层，列表标题改为「系列 · 产品名」，口味/规格留在辅助行。
+  // 系列若已被产品名整体覆盖（蓝氏 11 款系列＝完整产品名、顽皮金盾系列＝产品名前缀），则省略避免重复；
+  // 判据是整串互含，不再沿用 2–4 字片段裁剪——片段裁剪会把「K系列幼猫粮」削成「K系列幼」。
+  const seriesKey = v => String(v || '').replace(/[^\p{L}\p{N}\u4e00-\u9fff]/gu, '').toLocaleLowerCase('zh-CN');
+  const listSeries = p => PFDSCleaning.seriesLabel(PFDSCleaning.seriesName(p)).replace(/\s*[|｜]\s*/gu, ' · ');
+  const seriesCoveredByProduct = (series, product) => {
+    // 剥掉系列尾部的品类/层级通用词再比：「原始猎食猫粮」对「原始猎食渴望原味鸡猫粮」应算覆盖，
+    // 「K系列幼猫粮」剥不动（不是以猫粮结尾），仍会显示。
+    const core = String(series).replace(/(?:系列|全价猫粮|猫粮|犬粮)$/u, '');
+    const s = seriesKey(core), n = seriesKey(product);
+    if (!s) return true;
+    return s.length >= 2 && n.length >= 2 && (n.includes(s) || s.includes(n));
+  };
+  const listProductParts = p => ({series:'',product:PFDSDisplay.title(p)});
+  const listProductName = p => {
+    const {series, product} = listProductParts(p);
+    return series ? `${series} · ${product}` : product;
+  };
   // Mobile is a presentation of the same query, page and selected IDs, not a second catalogue.
   const mobileMedia = window.matchMedia('(max-width: 620px)');
   const filterClose = document.createElement('button');
@@ -3729,54 +6346,8 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     $('mobile-table').textContent=active?'产品卡片':'完整表格';
   });
   $('mobile-search').addEventListener('input',()=>{$('search').value=$('mobile-search').value;$('search').dispatchEvent(new Event('input',{bubbles:true}));});
-  function productMetaParts(p) {
-    const product = readableProductName(p);
-    const normalize = value => String(value || '').replace(/[^\p{L}\p{N}\u4e00-\u9fff]/gu, '').toLocaleLowerCase('zh-CN');
-    const productKey = normalize(product);
-    const bilingualAliases = [['classic', '经典'], ['barf', '霸弗'], ['airdried', '风干'], ['steamdried', '微蒸风干'], ['orijen', '渴望'], ['nutram', '纽顿'], ['toptrees', '领先']];
-    const brandKeys = String(p.brand || '').split(/[|｜/;；,&+\s]+/u).map(normalize).filter(key => key.length >= 2);
-    const isRedundant = value => {
-      const raw = String(value || '').trim();
-      const primary = raw.split(/[（(]/u, 1)[0].trim();
-      const key = normalize(primary);
-      if (!raw || key.length < 2) return false;
-      if (productKey.includes(key)) return true;
-      if (bilingualAliases.some(([english, chinese]) => (key.includes(english) && productKey.includes(normalize(chinese))) || (key.includes(normalize(chinese)) && productKey.includes(english)))) return true;
-      return (key.match(/[\u4e00-\u9fff]{2,}/g) || [])
-        .map(run => run.replace(/(?:猫粮|主食|配方|系列)$/u, ''))
-        .filter(run => run.length >= 2)
-        .some(run => productKey.includes(run) || (run.length >= 4 && Array.from({length: run.length - 3}, (_, index) => run.slice(index, index + 4)).some(part => productKey.includes(part))));
-    };
-    const cleanValue = value => {
-      const raw = String(value || '').trim();
-      let primary = raw.split(/[（(]/u, 1)[0].trim();
-      if (value === p.packageSize) return isRedundant(primary) ? '' : PFDSCleaning.brief(raw);
-      for (const brandKey of brandKeys) {
-        const brandPattern = String(p.brand || '').split(/[|｜/;；,&+\s]+/u).find(label => normalize(label) === brandKey);
-        if (brandPattern) primary = primary.replace(new RegExp(`^${brandPattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s®™]*`, 'iu'), '').trim();
-      }
-      const fragments = primary.split(/[|｜/;；,&+\s]+/u).filter(Boolean);
-      const dedupeFragment = fragment => {
-        if (isRedundant(fragment)) return '';
-        let result = fragment;
-        for (const run of (normalize(fragment).match(/[\u4e00-\u9fff]{2,}/g) || [])) {
-          for (let length = Math.min(4, run.length); length >= 2; length -= 1) {
-            for (let index = 0; index <= run.length - length; index += 1) {
-              const overlap = run.slice(index, index + length);
-              if (productKey.includes(overlap)) result = result.replace(overlap, '');
-            }
-          }
-        }
-        const cleaned = result.replace(/^(?:系列|猫粮|主食|配方)$/u, '').trim();
-        return normalize(cleaned).length < 2 ? '' : cleaned;
-      };
-      const kept = fragments.map(dedupeFragment).filter(Boolean);
-      if (!kept.length || isRedundant(primary)) return '';
-      return kept.join(' ');
-    };
-    return [PFDSCleaning.seriesName(p), PFDSCleaning.brief(p.flavor), p.packageSize].map(cleanValue).filter(Boolean);
-  }
-  const selectionName = p => window.PetFoodScatter.productLabel({...p,product:readableProductName(p)});
+  function productMetaParts(p) { return [PFDSDisplay.specification(p)].filter(Boolean); }
+  const selectionName = p => PFDSDisplay.title(p);
 
   function syncWorkspace() {
     for (const area of workspaces.areas) $(`workspace-${area}`).hidden = area !== workState.area;
@@ -3906,7 +6477,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
   const sorting = window.PetFoodSorting;
   const tableView = window.PetFoodTableView;
   let tableState = tableView.defaults(), tableWarning = '';
-  let coreOnly = false; // 核心产品一键筛选：true=仅人工确认核心；由 Charles 后台逐款标定，前端只提供一键查看
+  let coreOnly = false; // 核心口味一键筛选：true=仅人工确认核心；由 Charles 后台逐款标定，前端只提供一键查看
   try { tableState = tableView.read(localStorage); } catch { tableWarning = '上次显示设置未能读取，已使用基础营养；产品资料不受影响。'; }
   let metricCatalog = sorting.options(products);
   function saveTableState() {
@@ -3993,13 +6564,13 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
   $('score-mode').addEventListener('change', readScoreControls);
   $('score-price-scope').addEventListener('change', readScoreControls);
   const trialUI = window.PetFoodEvaluationUI({esc,getProducts:()=>products,getSelected:()=>selected,sourceStates:calibrationSourceStates,
-    label:p=>[p.brand,readableProductName(p),p.flavor].filter(Boolean).join(' · '),openDetail,
+    label:p=>[p.brand,PFDSDisplay.title(p)].filter(Boolean).join(' · '),openDetail,
     setSelected:ids=>{selected.clear();ids.forEach(id=>selected.add(id));currentPage=1;render();},
     riskChanged:()=>{renderScatter(filteredProducts());renderComparison();autoUI.render();selectionLab.render();}});
   const managementAttributes = window.PetFoodAttributes;
   const analysis = window.PetFoodAnalysis;
   const autoUI = window.PetFoodAnalysisUI({esc,getProducts:()=>products,getSelected:()=>selected,
-    label:p=>[p.brand,readableProductName(p),p.flavor].filter(Boolean).join(' · '),
+    label:p=>[p.brand,PFDSDisplay.title(p)].filter(Boolean).join(' · '),
     canEdit:()=>editorEnabled,getRisk:p=>trialUI.getRisk(p),openDetail,openEditor,changed:()=>render(),
     setSelected:ids=>{selected.clear();ids.filter(id=>products.some(p=>p.skuId===id)).forEach(id=>selected.add(id));currentPage=1;render();},
     showCompare:()=>setAnalysis('compare'),showChart:()=>{
@@ -4075,21 +6646,17 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     return conditions;
   }
 
+  const fatRangeText = p => PFDSDisplay.fatRange(p);
   function priceText(p) {
-    if (p.priceBasis?.unitStatus === 'range') return `${numberShown(p.priceBasis.min)}–${numberShown(p.priceBasis.max)}（范围记录）`;
-    return p.pricePerJin == null ? '口径待明确' : numberShown(p.pricePerJin);
-  }
-  function priceLabel(p) { return p.priceBasis?.label || '价格口径待明确'; }
-  function priceStatusLabel(p) {
-    return ({single_consistent:'规格价一致',bound:'已绑定报价',mismatch:'价格未对应',unmapped:'规格待核'}[p.priceBasis?.scope]
-      || (p.priceBasis?.label === '规格与价格对应未明确' ? '规格待核' : '口径待核'));
+    if (p.priceBasis?.unitStatus === 'range') return `${numberShown(Math.round(p.priceBasis.min))}–${numberShown(Math.round(p.priceBasis.max))}`;
+    return p.pricePerJin == null ? '—' : numberShown(Math.round(p.pricePerJin));
   }
 
   function unique(field) {
     return [...new Set(products.map(p => p[field]).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
   }
   function populate(select, values) {
-    values.forEach(value => select.insertAdjacentHTML('beforeend', `<option value="${esc(value)}">${esc(value)}</option>`));
+    values.forEach(value => select.insertAdjacentHTML('beforeend', `<option value="${esc(value)}">${esc(value==='老年'?'老年猫':value)}</option>`));
   }
   function refreshOptions() {
     const oldFactory = controls.factoryName.value;
@@ -4459,7 +7026,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
 
   function openPointGroup(group) {
     const first = group[0];
-    $('detail-content').innerHTML = `<div class="detail-title"><p>散点图同一位置</p><h2 id="detail-title">${group.length} 款产品</h2><p>粗蛋白 ${numberShown(first.protein, '%')}，粗脂肪 ${numberShown(first.fat, '%')}</p></div><div class="group-list">${group.map(p => `<button class="group-product" type="button" data-group-detail="${p.skuId}"><strong>${esc(p.brand)} · ${esc(readableProductName(p))}</strong><span>${esc([p.series, p.flavor].filter(Boolean).join(' · '))}　参考单价 ${esc(priceText(p))} · ${esc(priceLabel(p))}</span></button>`).join('')}</div>`;
+    $('detail-content').innerHTML = `<div class="detail-title"><p>散点图同一位置</p><h2 id="detail-title">${group.length} 款产品</h2><p>粗蛋白 ${numberShown(first.protein, '%')}，粗脂肪 ${numberShown(first.fat, '%')}</p></div><div class="group-list">${group.map(p => `<button class="group-product" type="button" data-group-detail="${p.skuId}"><strong>${esc(p.brand)} · ${esc(readableProductName(p))}</strong><span>${esc(PFDSDisplay.stage(p))}　参考单价 ${esc(priceText(p))} 元/斤</span></button>`).join('')}</div>`;
     $('detail-overlay').hidden = false;
     $('detail-content').querySelector('.detail-title p:last-child').textContent = positionText(first);
     $('detail-content').querySelectorAll('[data-group-detail]').forEach(button => button.addEventListener('click', () => openDetail(button.dataset.groupDetail)));
@@ -4481,21 +7048,22 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     if (key === 'function') {
       const evidence = query.evidenceFunctionEvidence(p);
       const basis = evidence.length ? '<small class="function-basis">有喂养/研究资料</small>' : '';
-      return `<td class="function-cell" title="${esc(query.functionRaw(p) ? '底表人工填写' : evidence.length ? '有喂养/研究资料；详情区分页面展示、研究引用和非正式效果资料' : query.functionValues(p).length ? '由产品名/系列明确定位匹配' : '')}">${esc(query.functionValueSummary(p))}${basis}</td>`;
+      return `<td class="function-cell">${esc(query.functionValueSummary(p))}${basis}</td>`;
     }
-    if (key === 'stage') return `<td>${esc(p.stage)}</td>`;
+    if (key === 'stage') return `<td title="${esc(PFDSDisplay.stage(p))}">${esc(p.stage==='老年'?'老年猫':p.stage)}</td>`;
     if (key === 'imported') return `<td><span class="chip ${p.importStatus === '进口' ? 'imported-chip' : ''}">${esc(p.importStatus)}</span></td>`;
-    return `<td class="metric-cell">${metricContent(p,key)}</td>`;
+    return `<td class="metric-cell">${metricContent(p,key,true)}</td>`;
   }
-  function metricContent(p,key) {
+  function metricContent(p,key,isList=false) {
     const m = sorting.metric(p,key), warning = m.basis === '单位/分母待明确' ? '单位待明确' : m.basis === '分母/方法待明确' ? '口径待明确' : '';
-    // D100：价格列不再在数值下方追加「规格待核 / 口径待核」小字（Charles：价格不需要增加描述）。
-    // 信息一条没丢——口径状态并入悬停提示（title）与详情页「价格与规格」。
-    const title = key === 'price'
-      ? [tableView.tooltip(p,key), `${priceLabel(p)}（${priceStatusLabel(p)}）`].filter(Boolean).join('；')
-      : tableView.tooltip(p,key);
-    const text = m.value===null?'—':key==='price'?numberShown(m.value)+' 元/斤':sorting.display(m);
-    return `<span tabindex="0" class="${m.value===null?'metric-missing':''}" title="${esc(title)}" aria-label="${esc(text+(title?'；'+title:''))}">${esc(text)}</span>${key !== 'price' && warning ? `<small class="metric-warning">${esc(warning)}</small>` : ''}`;
+    // Price is labeled as a reference price in the table; keep raw decimals and
+    // unresolved package/basis notes in the master, not in hover text.
+    const title = key === 'price' ? '' : tableView.tooltip(p,key);
+    const limit = sorting.ratioLimit(p,key);
+    const rangeText = key==='fat' ? fatRangeText(p) : '';
+    const text = rangeText || (m.value===null?'—':key==='price'?numberShown(Math.round(m.value))+' 元/斤':limit ? limit+numberShown(m.value)+'%' : isList && ['protein','fat'].includes(key) && m.comparator==='≥' ? numberShown(m.value)+'%' : sorting.display(m));
+    const origin = sorting.ratioSource?.(p,key) || '';
+    return `<span tabindex="0" class="${m.value===null&&!rangeText?'metric-missing':''}" title="${esc(title)}" aria-label="${esc(text+(origin?'；'+origin:'')+(title?'；'+title:''))}">${esc(text)}</span>${origin ? `<small class="metric-warning">${esc(origin)}</small>` : key !== 'price' && warning ? `<small class="metric-warning">${esc(warning)}</small>` : ''}`;
   }
   function rowHtml(p, columns) {
     const checked = selected.has(p.skuId) ? 'checked' : '';
@@ -4506,9 +7074,9 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
       (editorEnabled ? '勾选保存为核心，取消保存为非核心' : '只读；从本机编辑入口打开后可修改');
     return `<tr>
       <td><input class="compare-check" type="checkbox" data-sku="${p.skuId}" ${checked} aria-label="选择 ${esc(selectionName(p))}"></td>
-      <td class="core-cell"><input class="core-check" type="checkbox" data-core-sku="${esc(p.skuId)}" ${p.coreRoleStatus === 'confirmed' ? 'checked' : ''} ${!editorEnabled || coreSavePending ? 'disabled' : ''} aria-label="核心产品 ${esc(p.brand)} · ${esc(selectionName(p))}" title="${esc(coreTitle)}"></td>
+      <td class="core-cell"><input class="core-check" type="checkbox" data-core-sku="${esc(p.skuId)}" ${p.coreRoleStatus === 'confirmed' ? 'checked' : ''} ${!editorEnabled || coreSavePending ? 'disabled' : ''} aria-label="核心口味 ${esc(p.brand)} · ${esc(selectionName(p))}" title="${esc(coreTitle)}"></td>
       <td class="brand-cell"><button type="button" class="cell-jump" data-jump-brand="${esc(p.brandId)}" title="查看品牌情报：${esc(p.brand)}">${esc(p.brand)}</button></td>
-      <td class="product-cell"><strong>${esc(readableProductName(p))}</strong>${productMeta.length ? `<span>${esc(productMeta.join(' · '))}</span>` : ''}${themeNote}</td>
+      <td class="product-cell"><strong>${(() => { const parts = listProductParts(p); return (parts.series ? `<span class="series-prefix">${esc(parts.series)}</span> · ` : '') + esc(parts.product); })()}</strong>${productMeta.length ? `<span>${esc(productMeta.join(' · '))}</span>` : ''}${themeNote}</td>
       ${columns.map(key=>metricCell(p,key)).join('')}
       <td><button class="detail-button" data-detail="${p.skuId}">详情</button>${editorEnabled ? ` <button class="detail-button" data-edit="${p.skuId}">编辑</button>` : ''}</td></tr>`;
   }
@@ -4520,7 +7088,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     stage: {label:'阶段',type:'select',control:'stage'},
     imported: {label:'进口属性',type:'select',control:'imported'},
     function: {label:'功能',type:'select',control:'functionValue'},
-    core: {label:'核心产品',type:'toggle'},
+    core: {label:'核心口味',type:'toggle'},
     productionMode: {label:'生产方式',type:'select',control:'productionMode'},
     factory: {label:'工厂名称',type:'select',control:'factoryName'},
     brandFounded: {label:'品牌创立',type:'select',control:'brandFounded'},
@@ -4570,7 +7138,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
   }
   function headerFilterMarkup(key) {
     const definition = headerFilterDefinitions[key];
-    if (definition.type === 'toggle') return `<button type="button" class="secondary-button header-filter-toggle" data-header-filter-toggle aria-pressed="${coreOnly}">${coreOnly ? '当前：仅看核心产品' : '当前：全部产品'}</button><p class="theme-note">点按钮在「全部产品 / 仅人工确认核心」之间切换，与左侧筛选同步。</p>`;
+    if (definition.type === 'toggle') return `<button type="button" class="secondary-button header-filter-toggle" data-header-filter-toggle aria-pressed="${coreOnly}">${coreOnly ? '当前：仅看核心口味' : '当前：全部产品'}</button><p class="theme-note">点按钮在「全部产品 / 仅人工确认核心」之间切换，与左侧筛选同步。</p>`;
     if (definition.type === 'select') return `<label>筛选${esc(definition.label)}<select data-header-filter-value>${headerFilterOptions(definition.control)}</select></label>`;
     if (definition.type === 'search') return `<label>查找${esc(definition.label)}<input data-header-filter-value type="search" value="${esc(controls[definition.control].value)}" placeholder="输入关键词"></label>`;
     const mode = definition.mode ? `<label>比较口径<select data-header-filter-mode>${headerFilterOptions(definition.mode)}</select></label>` : '';
@@ -4613,7 +7181,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     if (definition.type === 'range-mode') popover.querySelector('[data-header-filter-mode]').value = controls[definition.mode].value;
     if (definition.type === 'toggle') {
       const toggle = popover.querySelector('[data-header-filter-toggle]');
-      const syncToggle = () => { toggle.setAttribute('aria-pressed', String(coreOnly)); toggle.textContent = coreOnly ? '当前：仅看核心产品' : '当前：全部产品'; };
+      const syncToggle = () => { toggle.setAttribute('aria-pressed', String(coreOnly)); toggle.textContent = coreOnly ? '当前：仅看核心口味' : '当前：全部产品'; };
       syncToggle();
       toggle.addEventListener('click', () => { setCoreOnly(!coreOnly); syncToggle(); });
     }
@@ -4637,7 +7205,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
       pepsinDigest:'胃蛋白酶消化率不等于动物喂养试验的消化率；不同方法不能仅按百分比排名。',
       tractDigest:'消化率需核对测定对象、方法与试验条件；不能直接等同每只猫的吸收率。',
       stage:'生命阶段是适用范围，不是品质等级；不同阶段的营养标示下限可能不同。',
-      core:'核心产品由Charles人工确定，是重点比较范围，不代表销量或品质排名。'
+      core:'核心口味由Charles人工确定，是重点比较范围，不代表销量或品质排名。'
     };
     $('metric-reading-note').textContent = readingNotes[metric?.key] || '参考价不是实时售价；≥ / ≤ 是保证下限 / 上限，不是实测值。空白不代表零。';
     const columns = tableView.effective(tableState,queryValues());
@@ -4762,12 +7330,8 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     selectionLab.render();
   }
 
-  function detailRawValue(key, value) {
-    const ratioKeys = ['animal_ingredient_ratio_raw','animal_protein_ratio_raw','total_tract_digestibility_raw','pepsin_digestibility_raw'];
-    const numeric = typeof value === 'number' ? value : (/^\s*\d+(?:\.\d+)?\s*$/.test(String(value)) ? Number(value) : NaN);
-    if (ratioKeys.includes(key) && Number.isFinite(numeric) && numeric >= 0 && numeric <= 100)
-      return `${numberShown(numeric <= 1 ? numeric * 100 : numeric)}%`;
-    return value;
+  function detailRawValue(key, value, limit = '') {
+    return PFDSDisplay.percentage({details:{[key]:value}},key,limit);
   }
 
   async function openDetail(skuId) {
@@ -4777,93 +7341,97 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     const has = value => value !== null && value !== undefined && String(value).trim() !== '';
     const text = value => has(value) ? String(value) : '';
     const section = (title, body, extra = '') => `<section class="detail-section reading-section ${extra}"><h3>${title}</h3>${body}</section>`;
-    const rawSection = (title, key) => has(d[key]) ? section(title, `<p>${esc(d[key])}</p>`) : '';
-    const fields = pairs => `<dl class="reading-fields">${pairs.filter(([,v])=>has(v)).map(([k,v])=>`<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`;
+    const detailValue = key => Object.hasOwn(p.presentation?.fields || {},key) ? p.presentation.fields[key] : PFDSDisplay.prose(d[key]);
+    const rawSection = (title, key) => has(detailValue(key)) ? section(title, `<p>${esc(detailValue(key))}</p>`) : '';
+    const fields = pairs => `<dl class="reading-fields">${pairs.filter(([,v])=>has(PFDSDisplay.prose(v))).map(([k,v])=>`<div><dt>${esc(k)}</dt><dd>${esc(PFDSDisplay.prose(v))}</dd></div>`).join('')}</dl>`;
     const quote = window.PetFoodSample.pricing(p);
-    const sourcePath = `${data.meta.sourceRoot.replace(/\/$/, '')}/${p.source.file}`;
     const functional = query.functionEvidenceGroups(p);
-    const cleaned = PFDSCleaning.inspect(p);
-    const cleaningSection = `<details class="detail-section"><summary>名称与规格整理记录</summary><p>易读名称：${esc(cleaned.displayName)}\n底稿名称：${esc(cleaned.rawName)}\n${esc(cleaned.packaging.interpretation)}</p>${cleaned.issues.map(x=>`<p>${esc(x)}</p>`).join('')}</details>`;
-    const sourceNotes = p.sourceNotes ? `<details class="detail-section"><summary>整理出处与待确认项</summary><p>${p.sourceNotes.state === 'stale' ? '原文已更新，以下出处对应旧记录。' : '以下为资料整理出处。'}</p><p>${esc(p.sourceNotes.notes['说明'])}</p>${fields(Object.entries(p.sourceNotes.notes['字段出处'] || {}))}${(p.sourceNotes.notes['待确认'] || []).map(q=>`<p>${esc(q)}</p>`).join('')}</details>` : '';
-    const nameHistory = p.nameHistory?.length ? `<details class="detail-section"><summary>旧名称与纠错记录</summary>${p.nameHistory.map(h=>`<p>${esc(h.product)} · ${esc(h.flavor || '')}<br>${esc(h.changedAt)} · ${esc(h.reason)}</p>`).join('')}</details>` : '';
 
     // Only reorganize source text: never infer a guarantee sign or convert its basis.
+    const componentGuarantees = /组件保证值/.test(d.other_guaranteed_analysis_raw || '') && /不作为整粮保证值/.test(d.other_guaranteed_analysis_raw || '');
     const guarantees = [];
     for (const [label,key] of [['粗蛋白','protein_raw'],['粗脂肪','fat_raw']]) {
       if (!has(d[key])) continue;
       const value = text(d[key]).trim();
-      guarantees.push([label, /^([≥≤<>]=?\s*)?\d+(\.\d+)?$/.test(value) ? value + '%' : value]);
+      guarantees.push([label, PFDSDisplay.percentage(p,key)]);
     }
     const guaranteeNotes = [];
-    for (const part of sorting.splitGuarantees(text(d.other_guaranteed_analysis_raw))) {
+    for (const part of componentGuarantees ? [] : sorting.splitGuarantees(detailValue('other_guaranteed_analysis_raw'))) {
       const match = part.match(/^(.+?)\s*([≥≤<>＝=].*)$/) || part.match(/^([^\d]+?)\s*(\d.*)$/);
       if (match && !/标注|除水|基准|物质|标准|注[:：]/.test(match[1])) guarantees.push([match[1].trim(),match[2]]);
       else guaranteeNotes.push(part);
     }
-    const nutrition = section('营养成分与保证值',
-      guarantees.length ? fields(guarantees) + `${guaranteeNotes.length ? `<p class="reading-note">${guaranteeNotes.map(esc).join('；')}</p>` : ''}<p class="reading-note">保留资料中的 ≥ / ≤；未标符号的数值不推定为最低或最高值。蛋白、脂肪等只有数值而没有比较符时，也不代表实测值，需以包装或检测报告的原文为准。</p>` : '<p class="reading-note">暂无营养成分记录。</p>');
+    const nutrition = componentGuarantees
+      ? section('分项营养成分与保证值', `<p>${esc(detailValue('other_guaranteed_analysis_raw'))}</p>`)
+      : section('营养成分与保证值',
+      guarantees.length ? fields(guarantees) + `${guaranteeNotes.length ? `<p class="reading-note">${guaranteeNotes.map(x=>esc(PFDSDisplay.prose(x))).join('；')}</p>` : ''}<p class="reading-note">标示保证值不等于实测值；保留 ≥、≤ 等原有符号，缺符号时不推定上下限。</p>` : '<p class="reading-note">暂无营养成分记录。</p>');
     const ratios = [
-      ['动物性原料占比','animal_ingredient_ratio_raw'],['动物性蛋白占比','animal_protein_ratio_raw'],
-      ['全肠道粗蛋白质消化率','total_tract_digestibility_raw'],['胃蛋白酶消化率','pepsin_digestibility_raw']
-    ].filter(([,key])=>has(d[key])).map(([label,key])=>[label,detailRawValue(key,d[key])]);
-    const ratioSection = ratios.length ? section('动物性成分与消化率', fields(ratios)) : '';
+      ['动物性原料占比','animal_ingredient_ratio_raw','animalIngredient'],['动物性蛋白占比','animal_protein_ratio_raw','animalProtein'],
+      ['全肠道粗蛋白质消化率','total_tract_digestibility_raw',''],['胃蛋白酶消化率','pepsin_digestibility_raw','']
+    ].filter(([,key])=>has(d[key])).map(([label,key,metricKey])=>[label,PFDSDisplay.percentage(p,key,metricKey ? sorting.ratioLimit(p,metricKey) : '')]);
+    const ratioSection = ratios.length ? section('动物性成分与消化率', fields(ratios) +
+      `<p class="reading-note">动物性原料与动物性蛋白不同；胃蛋白酶为体外指标，与仿生、活体消化率分别比较。</p>`) : '';
 
-    const quotePairs = [['包装规格',PFDSCleaning.brief(p.packageSize)],['参考总价（元）',p.activeQuote?.total ?? p.pagePriceRaw],
+    const quotePairs = [['包装规格',PFDSDisplay.specification(p)],['参考总价（元）',p.activeQuote?.total ?? PFDSDisplay.pagePrice(p)],
       ['报价对应包装',p.activeQuote ? `${p.activeQuote.package} · ${p.activeQuote.grams}g × ${p.activeQuote.quantity}` : ''],
       ['记录日期',p.activeQuote?.date],['渠道',p.activeQuote?.channel],['优惠条件',p.activeQuote?.conditions]];
     const quoteSection = section('规格与价格', fields(quotePairs) +
-      `<p class="reading-note">${priceStatusLabel(p)==='规格待核' ? '报价对应的包装尚待确认。' : ''}价格随渠道与活动变化，以购买时为准。</p>`);
+      '<p class="reading-note">参考价随渠道与活动变化，购买时以商品页面为准。</p>');
     const hasFunction = query.functionValues(p).length > 0;
-    const study = /^(无|未记录|暂无|未填写|—|-)$/.test(text(d.feeding_study_raw).trim()) ? '' : text(d.feeding_study_raw);
-    const functionSection = hasFunction || study || functional.length ? section('功能与喂养研究',
-      `${hasFunction ? `<p class="reading-function">${esc(query.functionValueSummary(p))}</p>` : ''}
-      ${study ? `<p>${esc(study)}</p>` : functional.map(item=>`<p>${esc(item.excerpt || item.raw || item.source)}</p>`).join('')}
-      <p class="reading-note">功能定位与研究资料不等同于每只猫的实际效果。</p>
-      ${functional.length ? `<details class="reading-evidence"><summary>查看功能依据与来源</summary>${functional.map(item=>`<p><strong>${esc(item.labels.join(' / '))}</strong> · ${esc(item.source)}</p><p>${esc(item.excerpt || item.raw)}</p>${item.reference ? `<p class="source-path">${esc(item.reference)}</p>` : ''}${item.limitation ? `<p class="reading-note">${esc(item.limitation)}</p>` : ''}`).join('')}</details>` : ''}`) : '';
+    const study = detailValue('feeding_study_raw');
+    const functionSection = hasFunction || study || functional.length ? section(study || functional.length ? '功能与喂养研究' : '功能定位',
+      `${study || functional.length ? '<p class="reading-note">以下为品牌引用的研究资料，结果只适用于对应试验条件。</p>' : ''}
+      ${hasFunction ? `<p class="reading-function">${esc(query.functionValueSummary(p))}</p>` : ''}
+      ${study ? `<p>${esc(PFDSDisplay.prose(study))}</p>` : functional.map(item=>`<p>${esc(PFDSDisplay.prose(item.excerpt || item.raw || item.source))}</p>`).join('')}
+      ${functional.length ? `<details class="reading-evidence"><summary>查看功能依据与来源</summary>${functional.map(item=>`<p><strong>${esc(item.labels.join(' / '))}</strong> · ${esc(item.source)}</p><p>${esc(PFDSDisplay.prose(item.excerpt || item.raw))}</p>${item.limitation ? `<p class="reading-note">${esc(PFDSDisplay.prose(item.limitation))}</p>` : ''}`).join('')}</details>` : ''}`) : '';
     const production = section('生产与品牌', fields([
-      ['生产方式',query.productionMode(p)],['生产工厂',query.factoryName(p)],['产地属性',p.importStatus],['保质期',d.shelf_life_raw]
+      ['适用阶段',PFDSDisplay.stage(p)],['生产方式',query.productionMode(p)],['生产工厂',query.factoryName(p)],['产地属性',p.importStatus],['保质期',PFDSDisplay.shelfLife(p)]
     ]) + `<div class="reading-links"><button class="secondary-button" id="detail-brand-intel" type="button">品牌介绍 →</button>${p.factoryProfileId ? '<button class="secondary-button" id="detail-factory-intel" type="button">工厂介绍 →</button>' : ''}</div>`);
     const originalKeys = [
-      ['产品形态','format_raw'],['工艺说明','process_claim_raw'],['页面卖点','marketing_claims_raw'],
+      ['产品形态','format_raw'],['工艺说明（品牌资料）','process_claim_raw'],['品牌介绍的卖点','marketing_claims_raw'],
       ['原料溯源','traceability_raw'],['工厂与进口资料','factory_import_raw'],
       ['研发资料','rd_capability_raw'],['品牌背书','brand_endorsement_raw']
     ];
-    const marketInfo = has(d.brand_positioning_raw)||has(d.market_position_raw)
-      ? section('定位与市场表现', fields([['产品定位',d.brand_positioning_raw],['市场表现',d.market_position_raw]])+'<p class="reading-note">以上为资料中的定位与市场描述，请留意统计时期及产品范围；销量与排名不代表本款品质。更多出处见“品牌介绍”。</p>') : '';
-    const originals = `<details class="detail-section reading-originals"><summary>补充资料与原文</summary>
-      ${fields([['完整产品名',p.product],['系列原文',p.series],['口味原文',p.flavor],['规格原文',p.packageSize],['适用阶段原文',p.stageRaw],['产品形态',p.formatRaw]])}
+    const marketInfo = has(detailValue('brand_positioning_raw'))||has(detailValue('market_position_raw'))
+      ? section('定位与市场表现', fields([['产品定位',detailValue('brand_positioning_raw')],['市场表现',detailValue('market_position_raw')]])+'<p class="reading-note">以上为资料中的定位与市场描述，请留意统计时期及产品范围；销量与排名不代表本款品质。更多出处见“品牌介绍”。</p>') : '';
+    const originals = `<details class="detail-section reading-originals"><summary>工艺、原料来源与品牌资料</summary>
+      ${fields([['完整产品名',p.product],['系列',PFDSDisplay.series(p)],['配方／款式',PFDSDisplay.flavor(p)],['规格说明',PFDSDisplay.specification(p)],['适用阶段',PFDSDisplay.stage(p)],['产品形态',PFDSDisplay.form(p)]])}
       ${originalKeys.filter(([,key])=>has(d[key])).map(([label,key])=>rawSection(label,key)).join('')}
-      ${rawSection('保证值原文（其余指标）','other_guaranteed_analysis_raw')}
-      ${p.activeQuote?.sourceText ? `<p>报价来源：${esc(p.activeQuote.sourceText)}</p>` : ''}
+      ${rawSection('其余保证值与口径说明','other_guaranteed_analysis_raw')}
     </details>`;
-    const maintenance = `<details class="detail-section reading-maintenance"><summary>内部维护信息</summary>
-      <div class="source-box">brand_id: ${esc(p.brandId)}<br>series_id: ${esc(p.seriesId)}<br>sku_id: ${esc(p.skuId)}<br>formula_version: ${esc(p.formulaVersion)}<br>工作表：产品信息 · 第 ${p.source.row} 行<br><span class="source-path">${esc(sourcePath)}</span></div>
-      ${fields([['核心产品',query.coreRaw(p)],['进口确认',p.importConfirmation ? JSON.stringify(p.importConfirmation) : ''],['进口原始分类',p.importStatusRule],['价格记录口径',quote.arithmetic]])}
-      ${cleaningSection}${sourceNotes}${nameHistory}
-      <button class="secondary-button copy-source" id="copy-source" type="button">复制工作簿路径</button>
-      ${editorEnabled ? '<button class="secondary-button" id="detail-verification" type="button">查看核验项</button><button class="primary-button detail-edit" id="detail-edit" type="button">编辑这款产品</button>' : ''}
-    </details>`;
-    const badges = [p.stage, p.process, p.importStatus, query.coreRaw(p)==='是' ? '核心产品' : ''].filter(Boolean);
+    const badges = [query.coreRaw(p)==='是' ? '核心口味' : ''].filter(Boolean);
+    const supplements = window.PetFoodSupplement;
+    const supplementGroups = supplements?.groupItems(p) || new Map();
+    const supplementBody = name => supplements?.body(p,name) || '';
+    const featureText = detailValue('marketing_claims_raw');
+    const processText = detailValue('process_claim_raw');
+    const traceText = detailValue('traceability_raw');
+    const fieldSection = (name, value, extra) => value || extra ? section(name, (value ? `<p>${esc(value)}</p>` : '') + (extra || '')) : '';
+    const directSections = [
+      fieldSection('产品特点（品牌介绍）', featureText, supplementBody('配方卖点与功能声称') + supplementBody('配方与原料')),
+      fieldSection('工艺与颗粒', processText, supplementBody('工艺与颗粒')),
+      fieldSection('原料来源', traceText, supplementBody('原料来源与生产')),
+      fieldSection('产品形态', PFDSDisplay.form(p), ''),
+      fieldSection('研发与检测资料', detailValue('rd_capability_raw'), supplementBody('检测与研究摘要') + (detailValue('brand_endorsement_raw') ? `<p>${esc(detailValue('brand_endorsement_raw'))}</p>` : '')),
+      fieldSection('使用与保存', '', supplementBody('包装与保存') + supplementBody('喂食与换粮')),
+      ...[...supplementGroups.keys()].filter(name => !['配方卖点与功能声称','配方与原料','工艺与颗粒','原料来源与生产','检测与研究摘要','包装与保存','喂食与换粮'].includes(name)).map(name=>section(name,supplementBody(name)))
+    ].join('');
+    const detailData = window.PetFoodDetailTemplate.fromProduct(p, {display:PFDSDisplay, query, sorting, priceText, supplement:supplements});
+    const fixedDetail = detailData;
+    const fixedNutrition = Object.fromEntries(detailData.nutrition);
     $('detail-content').innerHTML = `<div class="detail-title"><p class="reading-brand">${esc(p.brand)}</p>
       <h2 id="detail-title">${esc(readableProductName(p))}</h2>
       <div class="reading-badges">${badges.map(b=>`<span>${esc(b)}</span>`).join('')}</div>
       ${editorEnabled ? '<button class="secondary-button detail-edit-top" id="detail-edit-top" type="button">编辑资料</button>' : ''}
       </div>
-      <div class="detail-metrics"><div class="metric"><span>粗蛋白</span><strong>${numberShown(p.protein,'%')}</strong></div><div class="metric"><span>粗脂肪</span><strong>${numberShown(p.fat,'%')}</strong></div><div class="metric"><span>参考价 · 元/斤</span><strong>${esc(priceText(p))}</strong></div></div>
-      ${marketInfo}${quoteSection}${nutrition}${rawSection('配料 · 按原始顺序','ingredients_raw')}${rawSection('营养添加剂','additives_raw')}${ratioSection}
-      ${functionSection}${production}${originals}${visitorMode ? '' : maintenance}`;
+      <div class="detail-metrics"><div class="metric"><span>粗蛋白</span><strong>${esc(fixedNutrition['粗蛋白'] || '—')}</strong></div><div class="metric"><span>粗脂肪</span><strong>${esc(fixedNutrition['粗脂肪'] || '—')}</strong></div><div class="metric"><span>参考价 · 元/斤</span><strong>${esc(priceText(p))}</strong></div></div>
+      ${fixedDetail
+        ? window.PetFoodDetailTemplate.render(fixedDetail)
+        : `${marketInfo}${quoteSection}${nutrition}${rawSection('配料 · 按原始顺序','ingredients_raw')}${rawSection('营养添加剂','additives_raw')}${ratioSection}${functionSection}${production}${directSections}`}
+      `;
     $('detail-overlay').hidden = false;
     $('detail-overlay').querySelector('.drawer').scrollTop = 0;
     if(editorEnabled) $('detail-edit-top').onclick=()=>openEditor(skuId);
-    $('copy-source')?.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(sourcePath);
-        $('copy-source').textContent = '已复制路径';
-      } catch {
-        $('copy-source').textContent = '复制失败，请手动选中上方路径';
-      }
-    });
-    if (editorEnabled) $('detail-edit').addEventListener('click', () => openEditor(skuId));
     $('detail-brand-intel').addEventListener('click', () => {
       $('detail-overlay').hidden = true;
       setWorkspace('intel');
@@ -4873,16 +7441,6 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
       $('detail-overlay').hidden = true;
       setWorkspace('intel');
       window.PetFoodIntelNav?.showFactory(p.factoryProfileId);
-    });
-    if (editorEnabled) $('detail-verification').addEventListener('click', () => {
-      $('detail-overlay').hidden = true;
-      awaitVerificationPanel();
-      $('verification-search').value = p.product;
-      $('verification-priority').value = '';
-      $('verification-field').value = '';
-      $('verification-status').value = '';
-      verificationPage = 1;
-      renderVerification();
     });
   }
 
@@ -4895,11 +7453,11 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     ['factory_import_raw', '工厂 / 进口信息原文'],
     ['ingredients_raw', '配料原文（原始顺序）'], ['additives_raw', '营养添加剂原文'],
     ['marketing_claims_raw', '页面卖点 / 声称原文'], ['other_guaranteed_analysis_raw', '其他保证值原文'],
-    ['process_claim_raw', '工艺 / 官方原话'], ['shelf_life_raw', '保质期（未开封）'],
+    ['process_claim_raw', '工艺说明（品牌资料）'], ['shelf_life_raw', '保质期（未开封）'],
     ['animal_ingredient_ratio_raw', '动物性原料占比'], ['animal_protein_ratio_raw', '动物性蛋白占比'],
     ['total_tract_digestibility_raw', '全肠道粗蛋白质消化率'], ['pepsin_digestibility_raw', '胃蛋白酶消化率'],
-    ['feeding_study_raw', '正式喂养实验 / 研究信息'], ['traceability_raw', '原料溯源'],
-    ['brand_positioning_raw', '品牌定位原文'], ['market_position_raw', '市场地位原文'],
+    ['feeding_study_raw', '喂养与研究资料'], ['traceability_raw', '原料溯源'],
+    ['brand_positioning_raw', '品牌定位'], ['market_position_raw', '市场表现'],
     ['rd_capability_raw', '研发能力原文'], ['brand_endorsement_raw', '品牌背书原文']
   ];
   const shortEditFields = new Set(['page_price_raw','price_per_jin_raw','protein_raw','fat_raw','life_stage_raw','format_raw','function_raw','package_size_raw','shelf_life_raw']);
@@ -4926,7 +7484,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
       <p class="edit-notice">原文修改先预览再保存，保留旧版。产品名与口味的录入纠错在下面展开，SKU身份不变；核心、生产方式和工厂名称写回本款Excel底稿，分组单独保存。规格与价格不自动互算。</p>
 <form id="edit-form"><section class="detail-section"><h3>我的管理信息</h3><p class="detail-help">可自行创建分组，不用填原因或证据；这不是产品事实或功效判断。清空后保存可移除。</p>${attributeDefinitions.map(f => `<label class="edit-field"><span>${esc(f.displayName)}</span>${f.dataType === 'tags' ? `<input name="${esc(f.fieldKey)}" type="text" value="${esc(managementAttributes.values(p)[f.fieldKey].join('，'))}" placeholder="如：直播备选，日常对比"><small>逗号分隔，最多10个，每个30字；保存后可在高级筛选中选择。</small>` : `<textarea name="${esc(f.fieldKey)}" rows="3" maxlength="1000" placeholder="只记录你的比较备注">${esc(managementAttributes.values(p)[f.fieldKey])}</textarea><small>最多1000字，不自动成为审核或评分结论。</small>`}</label>`).join('')}</section><div class="edit-grid">${mainInputs}</div><details class="edit-guide"><summary>更多原文字段</summary><div class="edit-grid">${moreInputs}</div></details>
         <label class="edit-field"><span>进口 / 国产分类</span><select name="importStatus"><option value="">保持当前分类（${esc(p.importStatus)}）</option><option value="进口">进口</option><option value="国产">国产</option></select><small>直接选择即可，不必填写证据表；具体国家、工厂和手续不由此推导。</small></label>
-        <label class="edit-field"><span>核心产品</span><select name="coreRole"><option value="">保持当前状态（${esc(p.coreRoleStatus === 'confirmed' ? '已确认核心' : p.coreRoleStatus === 'excluded' ? '已确认非核心' : p.coreRoleStatus === 'candidate' ? '样板候选' : '未指定')}）</option><option value="confirmed">确认是核心产品</option><option value="excluded">确认不是核心产品</option><option value="unknown">恢复未指定（底稿留空）</option></select><small>人工选择写回本款底稿；候选不会自动变为核心。</small></label>
+        <label class="edit-field"><span>核心口味</span><select name="coreRole"><option value="">保持当前状态（${esc(p.coreRoleStatus === 'confirmed' ? '已确认核心' : p.coreRoleStatus === 'excluded' ? '已确认非核心' : p.coreRoleStatus === 'candidate' ? '样板候选' : '未指定')}）</option><option value="confirmed">确认是核心口味</option><option value="excluded">确认不是核心口味</option><option value="unknown">恢复未指定（底稿留空）</option></select><small>人工选择写回本款底稿；候选不会自动变为核心。</small></label>
         <label class="edit-field"><span>修改原因（改底稿原文时简短填写）</span><textarea name="reason" rows="2" placeholder="如：规格录入校正；只选分类/核心可留空"></textarea></label>
         <label class="edit-field"><span>证据位置或说明（可选）</span><input name="evidence" type="text" placeholder="截图文件名、包装批次、页面链接或人工确认说明"></label>
         <section class="edit-preview" id="edit-preview" aria-live="polite" hidden></section>
@@ -5053,11 +7611,11 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
       const history = response.ok ? await response.json() : [];
       $('edit-history').innerHTML = history.length ? history.map(item => {
         const changes = Object.entries(item.changes || {}).map(([key, values]) => {
-          const label = editFields.find(([field]) => field === key)?.[1] || (key === 'core_product_raw' ? '核心产品' : key);
+          const label = editFields.find(([field]) => field === key)?.[1] || (key === 'core_product_raw' ? '核心口味' : key);
           const display = key === 'function_raw' ? value => value == null || value === '' ? '' : value : shown;
           return `${esc(label)}：${esc(display(values.before))} → ${esc(display(values.after))}`;
         }).join('<br>');
-        const role = item.coreRoleBefore !== item.coreRoleAfter ? `<br>核心产品：${esc(roleLabel(item.coreRoleAfter))}` : '';
+        const role = item.coreRoleBefore !== item.coreRoleAfter ? `<br>核心口味：${esc(roleLabel(item.coreRoleAfter))}` : '';
         const imported = item.importStatusSelected ? `<br>进口分类：${esc(item.importStatusBefore)} → ${esc(item.importStatusAfter)}` : '';
         const attributes = Object.entries(item.attributeChanges || {}).map(([key, change]) => `<br>${esc(attributeDefinitions.find(f => f.fieldKey === key)?.displayName || key)}：${esc(managementAttributes.display(change.before))} → ${esc(managementAttributes.display(change.after))}`).join('');
         const backup = item.backupFile ? `<p class="source-path">旧版：${esc(data.meta.sourceRoot.replace(/\/$/, '') + '/' + item.backupFile)}</p>` : '';
@@ -5110,12 +7668,12 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
   }
 
   function showMaintenancePreview(request, result, back, detailSku = null) {
-    const label = key => editFields.find(([k]) => k === key)?.[1] || ({ brand_name: '品牌', series_name: '系列', product_name: '产品名', flavor: '口味',core_product_raw:'核心产品' })[key] || key;
+    const label = key => editFields.find(([k]) => k === key)?.[1] || ({ brand_name: '品牌', series_name: '系列', product_name: '产品名', flavor: '口味',core_product_raw:'核心口味' })[key] || key;
     $('edit-overlay').hidden = false;
     $('edit-content').innerHTML = `<h2>确认维护范围</h2><p>修改 ${result.changedCount} 款 · 新增 ${result.newCount} 款，尚未写回。</p>
       <p class="edit-notice">${esc(result.note || '只写回下列字段；旧版保留。核心是本款底稿字段；进口确认仍单独维护，新款不继承品牌确认或核心选择。')}</p>
       ${result.plan.operations.map(op => `<section class="detail-section"><h3>${op.kind === 'create' ? '新增' : '修改'}：${esc(op.brand)} · ${esc(op.product)}</h3><p class="source-path">${esc(op.source.file)}${op.source.row ? ' · 第' + op.source.row + '行' : ' · 表尾追加'}</p><dl>${Object.entries(op.changes).map(([k, v]) => `<div class="preview-change"><dt>${esc(label(k))}</dt><dd><span>原值</span>${esc(previewValue(v.before))}</dd><dd><span>新值</span>${esc(previewValue(v.after))}</dd></div>`).join('')}</dl></section>`).join('')}
-      ${result.plan.operations.filter(op=>op.provenance).map(op=>`<section class="detail-section"><h3>随产品保存的来源、口径与报价</h3><p>资料来源：${esc(op.provenance['说明'])}</p><p>字段出处：${esc(JSON.stringify(op.provenance['字段出处']))}</p><p>保留的疑点：${esc(op.provenance['待确认'].join('；')||'未填写')}</p><p>分析口径：${esc(op.analysisInputs?JSON.stringify(op.analysisInputs):'未知；不自动补比较符、基准或分母')}</p><p>报价：${esc(op.quote?`${op.quote.package} · ${op.quote.grams}g × ${op.quote.quantity}，总价${op.quote.total}元；${op.quote.sourceText||'未填出处'}`:'未绑定包装；不从规格猜报价')}</p><p>这不是已核实功效或品质评分。分类与核心角色不继承品牌选择。</p></section>`).join('')}
+      ${result.plan.operations.filter(op=>op.provenance).map(op=>`<section class="detail-section"><h3>随产品保存的来源、口径与报价</h3>${window.PetFoodSupplement.render({productSupplement:op.provenance['补充信息']||[]})}<p>资料来源：${esc(op.provenance['说明'])}</p><p>字段出处：${esc(JSON.stringify(op.provenance['字段出处']))}</p><p>保留的疑点：${esc(op.provenance['待确认'].join('；')||'未填写')}</p><p>分析口径：${esc(op.analysisInputs?JSON.stringify(op.analysisInputs):'未知；不自动补比较符、基准或分母')}</p><p>报价：${esc(op.quote?`${op.quote.package} · ${op.quote.grams}g × ${op.quote.quantity}，总价${op.quote.total}元；${op.quote.sourceText||'未填出处'}`:'未绑定包装；不从规格猜报价')}</p><p>这不是已核实功效或品质评分。分类与核心角色不继承品牌选择。</p></section>`).join('')}
       <p>原因：${esc(result.plan.reason)}</p><div class="edit-actions"><button class="secondary-button" id="maintenance-back">返回修改</button><button class="primary-button" id="maintenance-save" ${!result.plan.operations.length ? 'disabled' : ''}>确认写回并更新看板</button></div><p id="maintenance-message" role="status"></p>`;
     $('maintenance-back').addEventListener('click', back);
     $('maintenance-save').addEventListener('click', async () => {
@@ -5140,8 +7698,89 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     });
   }
 
+  let unifiedApplyPending = false;
+  function setupUnifiedMaintenance() {
+    const exportButton = $('unified-export');
+    const form = $('unified-form');
+    const fileInput = $('unified-file');
+    const previewButton = $('unified-preview-button');
+    const previewBox = $('unified-preview');
+    const summary = $('unified-summary');
+    const changes = $('unified-changes');
+    const applyButton = $('unified-apply');
+    const message = $('unified-message');
+    let preview = null;
+    const resetPreview = () => { preview = null; previewBox.hidden = true; applyButton.disabled = true; };
+    const setBusy = busy => {
+      exportButton.disabled = busy; fileInput.disabled = busy; previewButton.disabled = busy;
+      applyButton.disabled = busy || preview === null || unifiedApplyPending;
+    };
+    const requireEditor = () => { if (!editorEnabled) throw new Error('编辑服务不可用，请重新打开本机编辑入口。'); };
+    resetPreview();
+    fileInput.addEventListener('change', () => { resetPreview(); message.textContent = '文件已改变，请重新预览。'; });
+    exportButton.addEventListener('click', async () => {
+      setBusy(true); message.textContent = '正在导出全库统一母稿…';
+      try {
+        requireEditor();
+        const result = await maintenanceRequest('/api/unified-export', {});
+        if (typeof result.filename !== 'string' || !result.filename || typeof result.base64 !== 'string' || !result.base64 || !Number.isFinite(result.count)) throw new Error('导出结果不完整，请检查编辑服务。');
+        const bytes = Uint8Array.from(atob(result.base64), c => c.charCodeAt(0));
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+        const link = document.createElement('a'); link.href = url; link.download = result.filename; link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        message.textContent = `已导出完整母稿（${result.count}条）。编辑后上传预览。`;
+      } catch (error) { message.textContent = `导出失败：${error.message || '请检查编辑服务后重试。'}`; }
+      finally { setBusy(false); }
+    });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      resetPreview();
+      const file = fileInput.files[0];
+      if (!file || 公开资料记录$/i.test(file.name)) { message.textContent = '请选择 xlsx 格式的统一母稿。'; return; }
+      setBusy(true); message.textContent = '正在读取文件并核对改动…';
+      try {
+        requireEditor();
+        const encoded = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result.split(',')[1]);
+          reader.onerror = () => reject(new Error('文件读取失败，请重新选择。'));
+          reader.readAsDataURL(file);
+        });
+        if (!encoded) throw new Error('文件读取结果为空。');
+        const result = await maintenanceRequest('/api/unified-preview', { template: encoded });
+        if (!result.preview || typeof result.preview !== 'object' || Array.isArray(result.preview) || typeof result.summary !== 'string' || !result.summary.trim() || (result.changes !== undefined && (!Array.isArray(result.changes) || result.changes.some(item => typeof item !== 'string')))) throw new Error('预览结果不完整，请检查编辑服务。');
+        preview = result.preview;
+        summary.textContent = result.summary;
+        changes.replaceChildren();
+        (result.changes || []).forEach(item => { const li = document.createElement('li'); li.textContent = item; changes.append(li); });
+        changes.hidden = !(result.changes && result.changes.length);
+        previewBox.hidden = false;
+        message.textContent = '请核对预览；尚未保存。';
+      } catch (error) { resetPreview(); message.textContent = `预览失败：${error.message || '请检查编辑服务后重试。'}`; }
+      finally { setBusy(false); }
+    });
+    applyButton.addEventListener('click', async () => {
+      if (preview === null || unifiedApplyPending) return;
+      unifiedApplyPending = true; setBusy(true); message.textContent = '正在应用已确认的改动…';
+      try {
+        requireEditor();
+        const result = await maintenanceRequest('/api/unified-apply', { preview });
+        resetPreview();
+        message.textContent = typeof result.message === 'string' && result.message ? result.message : '改动已应用。';
+        try {
+          const response = await fetch('/api/data', { cache: 'no-store' });
+          if (!response.ok) throw new Error('刷新失败');
+          data = await response.json(); products = data.products; rebindAssoc(); syncSortControls();
+          refreshOptions(); render(); await refreshVerification();
+        } catch { message.textContent += ' 数据刷新失败，请手动刷新页面。'; }
+      } catch (error) { resetPreview(); message.textContent = `应用未能确认：${error.message || '请求中断。'} 请重新导出并核对当前资料后再预览，避免重复应用。`; }
+      finally { unifiedApplyPending = false; setBusy(false); }
+    });
+  }
+
   function openMaintenance(draft = {}) {
     if (!editorEnabled) return;
+    let intakeSupplements = [];
     $('detail-overlay').hidden = true; $('edit-overlay').hidden = false;
     const exportIds = selected.size ? [...selected] : filteredProducts().map(p => p.skuId);
     const brands = [...new Set(products.map(p => p.brand))].sort();
@@ -5153,7 +7792,15 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
       return shortEditFields.has(key) ? `<input name="${key}" value="${esc(draft[key] ?? '')}">` : `<textarea name="${key}" rows="3" maxlength="20000">${esc(draft[key] ?? '')}</textarea>`;
     };
     $('edit-content').innerHTML = `<h2>资料维护 / 新增产品</h2><p class="edit-notice">新增用下方表单或试行整理模板，先预览再保存到品牌Excel。未知留空；旧款改名从产品“编辑”进入，CSV仅供查阅。</p>
-      <details class="detail-section"><summary>Excel批量维护（原模板继续可用）</summary><p>导出${selected.size ? '选中' : '当前筛选'}的 ${exportIds.length} 款；修改模板后上传此处。包含原文字段、功能、核心产品、生产方式与工厂名称；核心填是/否/空，生产方式填自有/代工/空。整行删除不删除SKU；存在的空白字段会清空旧值，旧模板缺少的新增字段保持原值。查阅CSV不用于回写。来源/口径/报价用单款编辑或新增整理流程。</p>
+      <section class="edit-preview" aria-labelledby="unified-title">
+        <h3 id="unified-title">统一母稿（全部产品与情报）</h3>
+        <p>一次导出全库，无需筛选或勾选；包含产品与情报的原文和自动分类，正式与待补资料均包含。下载后在 Excel 中编辑，再上传预览；仅修改有变化的内容，保存前可见。</p>
+        <button class="primary-button" id="unified-export" type="button">导出完整 Excel</button>
+        <form id="unified-form"><label class="edit-field"><span>上传修改后的统一母稿（xlsx）</span><input id="unified-file" type="file" accept="公开资料记录,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required></label><button class="secondary-button" id="unified-preview-button" type="submit">预览改动</button></form>
+        <div id="unified-preview" class="detail-section" hidden><h3>保存前核对</h3><p id="unified-summary"></p><ul id="unified-changes"></ul><button class="primary-button" id="unified-apply" type="button">确认应用改动</button></div>
+        <p id="unified-message" role="status" aria-live="polite"></p>
+      </section>
+      <details class="detail-section"><summary>Excel批量维护（原模板继续可用）</summary><p>导出${selected.size ? '选中' : '当前筛选'}的 ${exportIds.length} 款；修改模板后上传此处。包含原文字段、功能、核心口味、生产方式与工厂名称；核心填是/否/空，生产方式填自有/代工/空。整行删除不删除SKU；存在的空白字段会清空旧值，旧模板缺少的新增字段保持原值。查阅CSV不用于回写。来源/口径/报价用单款编辑或新增整理流程。</p>
       <button class="secondary-button" id="maintenance-export" ${exportIds.length ? '' : 'disabled'}>导出可导入的Excel模板</button>
       <form id="maintenance-import-form"><label class="edit-field"><span>上传维护模板（xlsx，最大5MB）</span><input id="maintenance-file" type="file" accept="公开资料记录" required></label>
       <label class="edit-field"><span>批量修改原因</span><input name="reason" required minlength="2" maxlength="1000"></label><button class="primary-button">预览模板改动</button></form></details>
@@ -5164,11 +7811,13 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
       <label class="edit-field"><span>产品名（必填）</span><input name="product_name" required maxlength="200" value="${esc(draft.product_name || '')}"></label>
       <label class="edit-field"><span>口味</span><input name="flavor" maxlength="200" value="${esc(draft.flavor || '')}"></label>
       ${fields.map(k => `<label class="edit-field"><span>${esc(PFDSIntake.fields.find(([key]) => key === k)[1])}</span>${intakeControl(k)}</label>`).join('')}</div>
+      <div id="intake-supplement-preview"></div>
       <label class="edit-field"><span>资料来源位置（必填，保留图片顺序）</span><textarea name="intake_source" required maxlength="2000" rows="2" placeholder="如：详情页文件夹；01包装正面，02背标，03配料；采集日期。来源不表示已核实。"></textarea></label>
       <details class="detail-section"><summary>更多原文、字段出处与待确认问题</summary><div class="edit-grid">${editFields.filter(([k])=>!fields.includes(k) && !['production_mode_raw','factory_name_raw'].includes(k)).map(([k,l])=>`<label class="edit-field"><span>${esc(l)}</span><textarea name="${k}" rows="3" maxlength="20000">${esc(draft[k]??'')}</textarea></label>`).join('')}</div><label class="edit-field"><span>字段出处（可选，每行“字段名：位置”，名称按模板）</span><textarea name="intake_refs" rows="3" placeholder="规格：图02 背标净含量&#10;动物性原料占比：图05 投料说明"></textarea></label><label class="edit-field"><span>需要保留的冲突 / 未确定问题（每行一条）</span><textarea name="intake_questions" rows="3" placeholder="如：鲜肉比例与动物性原料占比分母不同，暂不互填"></textarea></label></details>
       ${analysis.editorHtml({},esc)}
       <details class="detail-section"><summary>明确包装参考报价（可选）</summary><label><input name="intake_quote" type="checkbox">随新产品录入明确报价</label><p>只计主包装，赠品不自动计重；未勾选则不录入报价，不从原规格推对应。</p><div class="edit-grid" id="intake-quote-fields" hidden>${PFDSIntake.quoteFields.map(([k,l,type])=>`<label class="edit-field"><span>${esc(l)}</span><input name="intake_quote_${k}" type="${type}" ${type==='number'?'step="any" min="0"':'maxlength="2000"'}></label>`).join('')}</div></details>
       <label class="edit-field"><span>新增原因</span><input name="reason" required minlength="2" maxlength="1000" value="${esc(draft.reason || '')}"></label><p>核心、生产方式和工厂名称只采用本次填写，默认留空；不继承品牌或其他产品的选择。</p><button class="primary-button">预览新增SKU</button></form></section><p id="maintenance-message" role="status"></p>`;
+    setupUnifiedMaintenance();
     const form = $('maintenance-new-form');
     const reviewPanel=document.createElement('section');
     reviewPanel.className='detail-section intake-review';
@@ -5185,7 +7834,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
         <p class="detail-help">检查只帮助缩小审核范围，不证明资料已核实。只更新价格或补充资料时，请保存草稿后从已有产品的“编辑”进入；新增仍需下方预览与确认。</p>`;
       return result;
     };
-    $('intake-review-button').addEventListener('click',()=>{try{showIntakeReview(PFDSIntake.fromForm(form,analysis));}catch(error){$('intake-review-result').textContent=error.message;}});
+    $('intake-review-button').addEventListener('click',()=>{try{showIntakeReview(PFDSIntake.fromForm(form,analysis,intakeSupplements));}catch(error){$('intake-review-result').textContent=error.message;}});
     const updateSeries = () => {
       const names = [...new Set(products.filter(p => p.brand === form.elements.brand_name.value).map(p => p.series))];
       form.elements.series_name.innerHTML = names.map(s => `<option ${s === draft.series_name ? 'selected' : ''}>${esc(s)}</option>`).join('');
@@ -5211,6 +7860,8 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
       const notes=v['来源']||{};form.elements.intake_source.value=notes['说明']||'';
       form.elements.intake_refs.value=Object.entries(notes['字段出处']||{}).map(([l,t])=>l+'：'+t).join('\n');
       form.elements.intake_questions.value=(notes['待确认']||[]).join('\n');
+      intakeSupplements = (notes['补充信息'] || []).map(x=>({...x}));
+      $('intake-supplement-preview').innerHTML = window.PetFoodSupplement.render({productSupplement:intakeSupplements});
       form.elements.analysisMode.value=a?'save':'keep';
       for(const k of Object.keys(analysis.INPUTS))form.elements['analysis_'+k].value=a?.[k]||'unknown';
       form.elements.analysis_energyKcalKg.value=a?.energyKcalKg??'';form.elements.analysis_sourceText.value=a?.sourceText||'';
@@ -5221,14 +7872,14 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     };
     const downloadDraft=v=>{const url=URL.createObjectURL(new Blob([JSON.stringify(v,null,2)],{type:'application/json'}));const link=document.createElement('a');link.href=url;link.download='产品整理草稿-v0.1.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
     $('intake-template').onclick=async()=>{try{const response=await fetch('/api/intake-template',{cache:'no-store'});if(!response.ok)throw new Error('整理模板读取失败，请检查编辑入口版本。');const v=await response.json();v['原文字段']['品牌']=form.elements.brand_name.value;v['原文字段']['系列']=form.elements.series_name.value;downloadDraft(v);$('intake-message').textContent='空白模板已下载；先保留原文和出处，未知保持null/unknown。';}catch(error){$('intake-message').textContent=error.message;}};
-    $('intake-export').onclick=()=>{try{downloadDraft(PFDSIntake.fromForm(form,analysis));$('intake-message').textContent='当前草稿已下载；不是事实主本，下次上传后继续整理。';}catch(error){$('intake-message').textContent=error.message;}};
+    $('intake-export').onclick=()=>{try{downloadDraft(PFDSIntake.fromForm(form,analysis,intakeSupplements));$('intake-message').textContent='当前草稿已下载；不是事实主本，下次上传后继续整理。';}catch(error){$('intake-message').textContent=error.message;}};
     $('intake-load').onclick=()=>{try{loadIntake(JSON.parse($('intake-json').value));}catch(error){$('intake-message').textContent=error.message;}};
     $('intake-file').onchange=async()=>{try{const file=$('intake-file').files[0];if(!file||file.size>200000)throw new Error('请选择200KB以内的JSON整理草稿。');loadIntake(JSON.parse(await file.text()));}catch(error){$('intake-message').textContent=error.message;}};
     if(draft.intakeDraft)loadIntake(draft.intakeDraft);
     form.addEventListener('submit', async event => {
       event.preventDefault();
       try {
-        const intakeDraft=PFDSIntake.fromForm(form,analysis),reason=form.elements.reason.value;
+        const intakeDraft=PFDSIntake.fromForm(form,analysis,intakeSupplements),reason=form.elements.reason.value;
         showIntakeReview(intakeDraft);
         const request = { draft:intakeDraft, reason };
         const result = await maintenanceRequest('/api/maintenance-preview', request);
@@ -5277,9 +7928,9 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     if (!editorEnabled || coreSavePending || !selected.size) return;
     const rows = products.filter(p => selected.has(p.skuId));
     const roleLabel = value => value === 'confirmed' ? '核心' : value === 'excluded' ? '非核心' : '样板候选 / 未设置';
-    $('edit-content').innerHTML = `<div class="detail-title"><h2 id="edit-title">批量设置核心产品</h2><p>已选 ${rows.length} 款 · 只改下方列出的产品</p></div>
+    $('edit-content').innerHTML = `<div class="detail-title"><h2 id="edit-title">批量设置核心口味</h2><p>已选 ${rows.length} 款 · 只改下方列出的产品</p></div>
       <p class="edit-notice">核心是你的人工选择，写回本款Excel并保留旧版；不需要证据表。选择中可能包含当前筛选外的产品，请核对名单。</p>
-      <form id="batch-form"><label class="edit-field"><span>设置为</span><select name="role"><option value="confirmed">核心产品</option><option value="excluded">非核心产品</option></select></label>
+      <form id="batch-form"><label class="edit-field"><span>设置为</span><select name="role"><option value="confirmed">核心口味</option><option value="excluded">非核心口味</option></select></label>
       <section class="edit-preview" id="batch-preview" hidden></section>
       <div class="edit-actions"><button class="secondary-button" id="batch-cancel" type="button">取消</button><button class="primary-button" id="batch-save" type="submit">预览所选产品</button></div>
       <p id="batch-message" class="edit-message" role="status"></p></form>`;
@@ -5429,7 +8080,7 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
       {title:'动物性成分与消化率',kind:'animalRatios',keys:metrics.filter(k=>animalKeys.includes(k)),note:'动物性原料与动物性蛋白的分母不同；体外胃蛋白酶消化率不等于体内消化率。缺失不代表较差。'}
     ].filter(g=>g.keys.length).map(g=>({...g,html:true,fields:g.keys.map(key=>[tableView.columns.find(d=>d.key===key).label,p=>metricContent(p,key)])}));
     const groups = [...metricGroups,
-      ...workspaces.groups.map((g,index)=>({title:g.title,kind:({'配方与含量口径':'animalRatios','包装与参考价格来源':'price','功能与喂养研究':'feedingStudy'})[g.title],fields:[...g.fields.filter(([,key])=>key!=='source.file').map(([label,key])=>[label,p=>key==='series'?PFDSCleaning.seriesName(p):key==='flavor'?PFDSCleaning.brief(p.flavor):(workspaces.displayValue(p,key)??(key.startsWith('activeQuote.')?'未记录':null))]),
+      ...workspaces.groups.map((g,index)=>({title:g.title,kind:({'配方与含量口径':'animalRatios','包装与参考价格来源':'price','功能与喂养研究':'feedingStudy'})[g.title],fields:[...g.fields.filter(([,key])=>key!=='source.file').map(([label,key])=>[label,p=>key==='series'?PFDSDisplay.series(p):key==='flavor'?PFDSDisplay.flavor(p):(workspaces.displayValue(p,key)??(key.startsWith('activeQuote.')?'未记录':null))]),
         ...(index===0 ? [['功能',p=>query.functionValues(p).join(' / ') || '—']] : [])]})),
       {title:'按我的条件',fields:[['当前结果与缺项',autoUI.text],['维护口径状态',p=>p.analysisInputState||'unknown'],['口径出处',p=>p.analysisInputs?.sourceText||null]]},
       {title:'我的偏好与管理记录',fields:[['个人偏好匹配',scoreText],...attributeDefinitions.map(f=>[f.displayName,p=>managementAttributes.display(managementAttributes.values(p)[f.fieldKey])])]}];
@@ -5553,12 +8204,12 @@ globalThis.PFDSCatalogScope={pendingIds:new Set(),select:(rows,pending=false)=>p
     const confirmed = products.filter(p => p.coreRoleStatus === 'confirmed').length;
     button.disabled = confirmed === 0;
     button.setAttribute('aria-pressed', String(coreOnly));
-    button.innerHTML = `${coreOnly ? '显示全部产品' : '只看核心产品'} <span id="core-count">(${confirmed})</span>`;
+    button.innerHTML = `${coreOnly ? '显示全部产品' : '只看核心口味'} <span id="core-count">(${confirmed})</span>`;
     $('core-quick-status').textContent = confirmed === 0
-      ? '尚未确认任何核心产品；在表格“核心”列勾选或在单款编辑中确认后，即可一键查看。'
+      ? '暂未标注核心口味。'
       : coreOnly
-        ? `当前仅显示人工确认核心 ${confirmed} 款；再点一次显示全部产品。`
-        : `核心产品由你在后台逐款人工标定（已确认 ${confirmed} 款）；点按钮一键查看，再点一次显示全部。`;
+        ? `当前只看核心口味；再次点击恢复全部产品。`
+        : `已标注 ${confirmed} 款核心口味；点击按钮筛选，再点恢复全部产品。`;
   }
   function setCoreOnly(next) {
     if (coreOnly === next) return;

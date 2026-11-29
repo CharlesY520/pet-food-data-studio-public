@@ -451,9 +451,11 @@ tbody tr:hover { background: #f8faf9; }
 .products-panel table { background: #fff; }
 .products-panel th, .products-panel td { padding: 10px 8px; }
 .brand-cell { min-width: 90px; max-width: 135px; overflow-wrap: anywhere; }
-.product-cell { min-width: 190px; }
+.product-cell { min-width: 210px; }
 .product-cell strong { display: block; color: var(--ink); max-width: 430px; }
-.product-cell span { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
+/* D124：系列前移到标题行，跟在产品名之前、视觉上弱于产品名，不占辅助行。 */
+.product-cell strong .series-prefix { display: inline; font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0; }
+.product-cell > span { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
 .product-cell .theme-match { color: #426b58; margin-top: 6px; line-height: 1.4; }
 .product-cell .function-match { color: var(--deep); margin-top: 6px; }
 .page-size-control { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
@@ -738,12 +740,21 @@ button.intel-brand-row { width: 100%; background: transparent; border: 0; font: 
 .intel-updates { margin: 4px 0; padding-left: 1.1rem; font-size: 0.86rem; line-height: 1.6; }
 .intel-sources { margin: 4px 0; padding-left: 1.1rem; font-size: 0.82rem; }
 .intel-sources li { margin: 2px 0; }
+/* D120：品牌/工厂情报的「产品对应」清单——按品牌或系列折叠，逐款口味/规格/工厂 */
+.intel-product-group { border-top: 1px dashed var(--line); padding: 4px 0; }
+.intel-product-group:first-of-type { border-top: none; }
+.intel-product-group > summary { cursor: pointer; font-size: 0.86rem; font-weight: 600; padding: 2px 0; }
+.intel-product-group > summary small { color: var(--muted); font-weight: 400; margin-left: 4px; }
+.intel-products { margin: 4px 0 2px; padding-left: 1.4rem; font-size: 0.84rem; line-height: 1.7; }
+.intel-products small { color: var(--muted); }
+.intel-products .intel-link { padding: 0 6px; font-size: 0.78rem; }
 /* D105：带 URL 的来源显示为可点链接，用虚线下划线区分于普通文本来源 */
 .intel-source-link { color: inherit; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; cursor: pointer; }
 .intel-source-link:hover { text-decoration-style: solid; }
 .factory-type { font-size: 0.72rem; padding: 1px 7px; border-radius: 999px; margin-right: 6px; }
 .factory-type-oem { background: #fff0e7; color: #9b4c27; }
 .factory-type-own { background: #e6f4ec; color: #205b40; }
+.factory-type-neutral { background: #f1f3f4; color: #515b62; }
 @media (max-width: 900px) { .intel-profile-grid { grid-template-columns: 1fr; } }
 
 /* 产品表：情报短口径列 */
@@ -880,11 +891,20 @@ button.intel-brand-row { width: 100%; background: transparent; border: 0; font: 
 #detail-overlay .detail-metrics span { font-size: 12px; color: #536858; }
 #detail-overlay .reading-section { padding: 22px 0 0; margin: 22px 0 0; border-top: 1px solid #e4e7df; }
 #detail-overlay .reading-section h3 { margin: 0 0 12px; font-size: 17px; line-height: 1.5; font-weight: 650; }
+#detail-overlay .detail-text-block { margin-top: 16px; }
+#detail-overlay .detail-text-block h4 { margin: 0; font-size: 14px; font-weight: 600; color: #627166; }
+#detail-overlay .detail-text-block p { white-space: pre-wrap; }
 #detail-overlay .reading-section p { margin: 8px 0 0; font-size: 15px; line-height: 1.85; color: #37463c; overflow-wrap: anywhere; }
 #detail-overlay .reading-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 28px; margin: 0; }
 #detail-overlay .reading-fields > div { display: grid; grid-template-columns: minmax(90px, .9fr) minmax(0,1.1fr); gap: 12px; align-items: baseline; padding: 10px 0; border-bottom: 1px solid #eef0e9; min-width: 0; }
 #detail-overlay .reading-fields dt { font-size: 13px; color: #627166; line-height: 1.6; }
-#detail-overlay .reading-fields dd { margin: 0; font-size: 14px; line-height: 1.65; color: #233c2d; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#detail-overlay .reading-fields dd { margin: 0; font-size: 14px; line-height: 1.65; color: #233c2d; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; white-space: pre-wrap; }
+#detail-overlay .reading-animal-metrics { margin-top: 20px; }
+#detail-overlay .reading-animal-metrics h4 { margin: 0 0 5px; font-size: 14px; font-weight: 600; color: #627166; }
+#detail-overlay .reading-fields > .reading-list-note { grid-column: 1 / -1; }
+#detail-overlay .reading-value-list:not(.reading-guaranteed-values) { margin: 8px 0 0; padding-left: 21px; }
+#detail-overlay .reading-guaranteed-values { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px 18px; margin: 6px 0 0; padding: 0; list-style: none; }
+#detail-overlay .reading-guaranteed-values li { min-width: 0; padding: 5px 8px; border-radius: 6px; background: #f6f8f3; overflow-wrap: anywhere; }
 #detail-overlay .reading-section:first-of-type .reading-fields { grid-template-columns: 1fr; }
 #detail-overlay .reading-section:first-of-type .reading-fields > div { grid-template-columns: 125px minmax(0,1fr); }
 #detail-overlay p.reading-note { font-size: 12px; line-height: 1.65; color: #6a756b; }
@@ -903,6 +923,7 @@ button.intel-brand-row { width: 100%; background: transparent; border: 0; font: 
   #detail-overlay .detail-metrics strong { font-size: 22px; }
   #detail-overlay #detail-content .reading-fields { grid-template-columns: 1fr; }
   #detail-overlay .reading-fields > div, #detail-overlay .reading-section:first-of-type .reading-fields > div { grid-template-columns: 115px minmax(0,1fr); }
+  #detail-overlay .reading-guaranteed-values { grid-template-columns: 1fr; }
 }
 /* Internal preference experiment: compact summary first; evidence remains on demand. */
 #selection-lab { margin-bottom: 24px; }
@@ -941,3 +962,8 @@ button.intel-brand-row { width: 100%; background: transparent; border: 0; font: 
 .lab-card fieldset { min-width: 0; border: 1px solid #d9e2dd; padding: 12px; display: grid; gap: 10px; }
 .lab-card input,.lab-card select,.lab-card textarea { max-width: 100%; box-sizing: border-box; }
 @media(max-width:620px) { .lab-dimensions,#selection-lab .edit-grid { grid-template-columns: 1fr; } .lab-card { padding: 12px; } }
+
+/* Supplemental page material stays readable at desktop and phone widths. */
+.reading-supplement .supplement-item + .supplement-item { margin-top: 18px; padding-top: 16px; border-top: 1px solid #eef0e9; }
+.reading-supplement .supplement-item h4 { margin: 0 0 8px; font-size: 15px; line-height: 1.65; }
+.reading-supplement .supplement-item p { white-space: pre-wrap; overflow-wrap: anywhere; }

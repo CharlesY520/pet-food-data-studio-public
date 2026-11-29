@@ -5,9 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Pet Food Data Studio</title>
   <meta name="description" content="猫粮事实筛选、已收录产品分布与 SKU 横向比较工具">
-  <link rel="stylesheet" href="styles.css?v=internal-v0.6.37">
-  <link rel="stylesheet" href="feedback.css?v=internal-v0.6.37">
-<link rel="preload" as="script" href="release-app-46e21d38d4b8ab44.js"></head>
+  <link rel="stylesheet" href="styles.css?v=nutrition-groups-2">
+  <link rel="stylesheet" href="feedback.css?v=internal-v0.6.48">
+<link rel="preload" as="script" href="release-app-4b35b9cb764f7fde.js">  <script>(function(){try{var p=new URLSearchParams(location.search);if(p.get("desktop")==="1"){sessionStorage.setItem("pfds-view","desktop");return;}if(p.get("desktop")==="0")sessionStorage.removeItem("pfds-view");if(sessionStorage.getItem("pfds-view")==="desktop")return;if(/Android|iPhone|iPod|Mobile|MicroMessenger/i.test(navigator.userAgent)||Math.min(screen.width,window.innerWidth)<=768){location.replace("./mobile/"+(location.hash||""));}}catch(e){}})();</script>
+</head>
 <body data-audience="visitor">
   <header class="topbar">
     <div class="brand-lockup">
@@ -28,7 +29,7 @@
       <button type="button" class="workspace-tab" data-workspace="intel" aria-pressed="false">情报库</button>
       <button type="button" class="workspace-tab" data-workspace="manage" aria-pressed="false">资料管理</button>
       <span id="workspace-selection">未选产品</span>
-      <a class="secondary-button" id="pending-products-link" href="?catalog=pending">待补新品（10）</a>
+      <a class="secondary-button" id="pending-products-link" href="?catalog=pending">待补新品（22）</a>
     </nav>
     <section class="mode-banner" aria-label="资料编辑入口">
       <div><strong id="mode-title">正在连接编辑入口…</strong><p id="mode-help"></p></div>
@@ -80,8 +81,8 @@
           <label>生产方式<select id="production-mode-filter"><option value="">全部</option><option value="自有">自有</option><option value="代工">代工</option><option value="empty">未填写</option></select></label>
           <label>工厂名称<select id="factory-filter"><option value="">全部工厂</option><option value="filled">有工厂名称</option><option value="empty">未填写</option></select></label>
         </div>
-        <div class="core-quick" aria-label="核心产品快捷入口">
-          <button class="core-toggle-button" id="core-toggle" type="button" aria-pressed="false">只看核心产品</button>
+        <div class="core-quick" aria-label="核心口味快捷入口">
+          <button class="core-toggle-button" id="core-toggle" type="button" aria-pressed="false">只看核心口味</button>
           <span class="visually-hidden" id="core-quick-status" aria-live="polite"></span>
         </div>
         <div class="basic-ranges" aria-label="常用营养与价格范围">
@@ -123,7 +124,7 @@
           <fieldset><legend>水溶性氯化物参考</legend><label>比较口径<select id="chloride-mode"><option value="">不筛</option><option value="bounded">明确上限/等值</option><option value="declared">有原文声明值（候选）</option><option value="unknown">口径不足 / 待核</option></select></label><div class="range-row"><input id="chloride-min" type="number" step="0.01" placeholder="最低"><span>—</span><input id="chloride-max" type="number" step="0.01" placeholder="最高"></div><small>水溶性氯化物不是氯化钠，也不等于咸度；氯化钠/氯化钾仅显示是否出现在添加剂原文。</small></fieldset>
           <fieldset><legend>动物性成分</legend><label>动物性原料占比<select id="animal-ingredient-mode"><option value="">不筛</option><option value="comparable">有明确单位/分母</option><option value="unknown">单位或分母待核</option></select></label><div class="range-row"><input id="animal-ingredient-min" type="number" min="0" max="100" step="0.1" placeholder="最低"><span>—</span><input id="animal-ingredient-max" type="number" min="0" max="100" step="0.1" placeholder="最高"></div><label>动物性蛋白 / 总蛋白<select id="animal-protein-mode"><option value="">不筛</option><option value="comparable">有明确单位/分母</option><option value="unknown">单位或分母待核</option></select></label><div class="range-row"><input id="animal-protein-min" type="number" min="0" max="100" step="0.1" placeholder="最低"><span>—</span><input id="animal-protein-max" type="number" min="0" max="100" step="0.1" placeholder="最高"></div><small>动物性原料比例与动物性蛋白比例分开；只有同口径时才可派生动物来源蛋白密度。</small></fieldset>
         </div>
-        <details class="filter-disclosure filter-help"><summary>筛选说明</summary><div class="filter-note">条件同时作用于统计、散点和列表。未知值不按0处理；“人工确认核心”不含样板候选。更多筛选收起后，已填条件仍有效，可从结果上方查看或重置。磷、水溶性氯化物、动物性原料与动物性蛋白改为在表头筛选：把对应列加进表头，点列头漏斗即可（值与左侧共用一套条件）。</div></details>
+        <details class="filter-disclosure filter-help"><summary>筛选说明</summary><div class="filter-note">条件同时作用于统计、散点和列表。未知值不按0处理；“核心口味”由后台人工选择。更多筛选收起后，已填条件仍有效，可从结果上方查看或重置。磷、水溶性氯化物、动物性原料与动物性蛋白改为在表头筛选：把对应列加进表头，点列头漏斗即可（值与左侧共用一套条件）。</div></details>
         <!-- D099：每个可加入表头的营养指标都配一组最低/最高输入，供表头漏斗使用。
              它们不在左侧栏铺开（保持筛选栏简洁），由 app.js 按列动态生成，仍是同一套筛选链路。 -->
         <div id="metric-range-controls" hidden aria-hidden="true"></div>
@@ -176,7 +177,7 @@
           <div id="management-verification"></div>
           <section class="panel app-footer" id="data-source-notes" aria-label="数据来源与边界说明">
             <div class="panel-heading"><div><p class="section-kicker">来源与边界</p><h2>数据来自公开资料</h2></div></div>
-            <p><strong>产品事实</strong>：以 38 份品牌工作簿为主本整理；品牌与工厂情报（成立/背景/规模/舆情/召回）来自官网、工商公示、权威媒体等公开信息核验，来源分级 [S] 官网/官方 · [T] 权威媒体/监管 · [C] 一般来源 · [U] 未证实；冲突口径并列记录、不合并。</p>
+            <p><strong>产品事实</strong>：以后台导出的统一母稿维护；品牌与工厂情报（成立/背景/规模/舆情/召回）来自官网、工商公示、权威媒体等公开信息核验，来源分级 [S] 官网/官方 · [T] 权威媒体/监管 · [C] 一般来源 · [U] 未证实；冲突口径并列记录、不合并。</p>
             <p>本看板为只读快照（生成时间 <span id="footer-generated-at">—</span>）；价格为参考记录，随品牌活动浮动，非固定售价；≥/≤ 为保证值非实测。修改产品资料请走编辑入口并留痕，写回规则见《工厂信息维护规范》。</p>
           </section>
         </section>
@@ -485,7 +486,7 @@
         <p>数值排序比较的是已记录数字，不是实际营养高低或质量排名。≥、≤、实测值和基准未明的记录不能因为排在一起就视为完全可比。空白、—或未收录不代表零；范围、多值或口径不清的原文可能仍在详情中，但不进入对应数值比较。</p>
         <p>图中参考交点只是你设置的视觉参考，不是合格线，也不改变坐标值。点上的数字表示重叠产品款数；颜色表示所选类别，不表示品质等级。缺少当前轴指标的产品不画点，仍保留在列表；价格放大只改图形范围。</p>
         <p>偏好分数表示与当前条件和权重的匹配，不是营养合格率、医学评价或品质评级。先看分项与缺失原因，再看总分；不同方案的分数不能直接混排。</p>
-        <p>核心产品由Charles人工确定，是重点比较范围，不是销量或品质排名。内部版星标用于保存核心选择，比较勾选只临时选入2–6款；公开版规划隐藏星标操作列，只保留核心筛选，访客不能修改。</p>
+        <p>核心口味由Charles人工确定，是重点比较范围，不是销量或品质排名。内部版星标用于保存核心选择，比较勾选只临时选入2–6款；公开版隐藏星标操作列，只保留核心筛选，访客不能修改。</p>
         <p>生成日期是本次看板整理时间，不代表每条资料都在当天核实。旧报价、旧配方和旧工厂记录需要结合各自来源日期与适用版本查看。</p>
       </section>
       <section class="detail-section" id="guide-brand-factory"><h3>品牌与工厂</h3>
@@ -542,6 +543,12 @@
   
   
   
-<aside id="release-status" role="status" style="position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:99999;max-width:90vw;padding:14px 22px;background:#fff9ef;color:#413d32;border:1px solid #ded5c5;border-radius:14px;box-shadow:0 4px 20px #0002"><span id="release-message" aria-live="polite">正在载入猫粮资料…</span><small id="release-loading-hint" style="display:block;margin-top:4px;font-size:12px;line-height:1.6;color:#696252">首次载入可能需要约20秒，网络较慢时会更久，请稍候。</small> <a id="release-retry" href="" hidden>重新加载</a><noscript>请启用浏览器 JavaScript 后重新打开。</noscript></aside><script defer src="release-bootstrap-640823f964536595.js"></script>  <script defer src="public-analytics.js"></script>
+  
+  
+  
+  
+  
+  
+<aside id="release-status" role="status" style="position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:99999;max-width:90vw;padding:14px 22px;background:#fff9ef;color:#413d32;border:1px solid #ded5c5;border-radius:14px;box-shadow:0 4px 20px #0002"><span id="release-message" aria-live="polite">正在载入猫粮资料…</span><small id="release-loading-hint" style="display:block;margin-top:4px;font-size:12px;line-height:1.6;color:#696252">首次载入可能需要约20秒，网络较慢时会更久，请稍候。</small> <a id="release-retry" href="" hidden>重新加载</a><noscript>请启用浏览器 JavaScript 后重新打开。</noscript></aside><script defer src="release-bootstrap-f51018f89a8e3edd.js"></script>  <script defer src="public-analytics.js"></script>
 </body>
 </html>

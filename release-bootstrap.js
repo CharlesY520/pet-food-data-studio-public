@@ -45,6 +45,15 @@
     const selected = q?.function, evidence = [], denied = new Set();
     // Never use brand, ingredients, claims, stage or name history to infer positioning.
     const fields = [['产品名', p?.product], ['系列', p?.series]];
+    const productName = String(p?.product ?? '').trim();
+    const flavor = String(p?.flavor ?? p?.details?.flavor ?? '').trim();
+    const normalizeName = value => String(value ?? '').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+    // A distinct flavor/sales-option label is not itself product positioning.
+    // Some older rows copy the whole product name into flavor; that is not a
+    // separate flavor label, so keep the direct product-name evidence there.
+    // Apply the same exclusion to product and series matches.
+    const distinctFlavor = flavor && productName && normalizeName(flavor) !== normalizeName(productName) ? flavor : '';
+    const normalizedFlavor = normalizeName(distinctFlavor);
     for (const [key, pattern] of Object.entries(functionPatterns)) {
       if (selected && selected !== 'any' && selected !== key) continue;
       for (const [source, value] of fields) {
@@ -53,6 +62,8 @@
         if (functionReferences.test(raw) || (raw.match(/款|\bSKU\b/gi) || []).length > 1) continue;
         const quotes = [...raw.matchAll(/“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|'[^']*'/gu)];
         for (const hit of raw.matchAll(new RegExp(pattern.source, 'gi'))) {
+          if ((source === '产品名' || source === '系列') && normalizedFlavor
+            && normalizedFlavor.includes(normalizeName(hit[0]))) continue;
           if (quotes.some(quote => hit.index >= quote.index && hit.index < quote.index + quote[0].length)) continue;
           const before = raw.slice(0, hit.index).split(/[;；。！？\r\n|｜]/u).pop();
           const after = raw.slice(hit.index + hit[0].length).split(/[;；。！？\r\n|｜]/u)[0];
@@ -103,7 +114,9 @@
   }
   function functionValues(p) {
     const rawValues = [...new Set(functionRaw(p).split(/[,，;；、\n|｜]+/u).map(v => v.trim()).filter(Boolean))];
-    return rawValues.length ? rawValues : [...new Set(functions(p).map(key => functionLabels[key]).filter(Boolean))];
+    const aliases={'美毛护肤':'美毛健肤','美毛推荐':'美毛健肤','调理肠胃':'肠胃消化护理','肠胃健康':'肠胃消化护理','体重管理':'控重绝育','体态管理':'控重绝育','长肉肉推荐':'增重长肉','长肉增肌':'增重长肉'};
+    const values=rawValues.length ? rawValues : functions(p).map(key => functionLabels[key]).filter(Boolean);
+    return [...new Set(values.map(v=>aliases[v]||v))];
   }
   function functionValueSummary(p) { return functionValues(p).join(' / '); }
   function matchesFunctionValue(p, value) {
@@ -122,7 +135,7 @@
     return String(Object.hasOwn(p?.details || {}, 'production_mode_raw') ? p.details.production_mode_raw ?? '' : p?.productionMode ?? '').trim();
   }
   function factoryName(p) {
-    return String(Object.hasOwn(p?.details || {}, 'factory_name_raw') ? p.details.factory_name_raw ?? '' : p?.factoryName ?? '').trim();
+    return String(Object.hasOwn(p?.details || {}, 'factory_name_raw') ? p.details.factory_name_raw ?? '' : p?.factoryName ?? '').trim().replace(/[（(]待背标确认[)）]\s*$/, '').trim();
   }
   function matchesFactory(p, value) {
     const name = factoryName(p);
@@ -389,7 +402,7 @@ return module.exports;
   }
   return {create};
 })();
-  const get = staticLoader.create({"catalog": "display-catalog-ccb5631cdac972d5.json", "revision": "349c5b6afcd8cb77", "total": 199}, {progress, textEvidence: publicTextQuery.textEvidence});
+  const get = staticLoader.create({"catalog": "display-catalog-c3b2e63a9e524324.json", "revision": "fff07c74aa0d61ed", "total": 206}, {progress, textEvidence: publicTextQuery.textEvidence});
   try {
     const info=await get('/api/release'),products=[];
     const pages=new Array(Math.ceil(info.total/25));
@@ -429,7 +442,7 @@ return module.exports;
     window.PFDSSelectionPilot={candidate:(p,s)=>candidate('pilot',p,s)};
     window.PFDSSelectionReviewed={candidate:(p,s)=>candidate('reviewed',p,s),resolve:(p,s,saved)=>candidate('reviewed',p,s)||saved};
     progress('正在准备图表与筛选…');
-    for(const src of ["release-app-46e21d38d4b8ab44.js"]) await new Promise((resolve,reject)=>{
+    for(const src of ["release-app-4b35b9cb764f7fde.js"]) await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(new Error('页面程序加载超时，请重新加载')),20000);
       const script=document.createElement('script');script.src=src;
       script.onload=()=>{clearTimeout(timer);resolve();};
