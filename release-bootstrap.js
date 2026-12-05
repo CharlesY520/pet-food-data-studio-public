@@ -402,7 +402,7 @@ return module.exports;
   }
   return {create};
 })();
-  const get = staticLoader.create({"catalog": "display-catalog-c3b2e63a9e524324.json", "revision": "fff07c74aa0d61ed", "total": 206}, {progress, textEvidence: publicTextQuery.textEvidence});
+  const get = staticLoader.create({"catalog": "display-catalog-33cbacb4d967cfb1.json", "revision": "b54ae326ab5b9736", "total": 206}, {progress, textEvidence: publicTextQuery.textEvidence});
   try {
     const info=await get('/api/release'),products=[];
     const pages=new Array(Math.ceil(info.total/25));
@@ -442,7 +442,7 @@ return module.exports;
     window.PFDSSelectionPilot={candidate:(p,s)=>candidate('pilot',p,s)};
     window.PFDSSelectionReviewed={candidate:(p,s)=>candidate('reviewed',p,s),resolve:(p,s,saved)=>candidate('reviewed',p,s)||saved};
     progress('正在准备图表与筛选…');
-    for(const src of ["release-app-4b35b9cb764f7fde.js"]) await new Promise((resolve,reject)=>{
+    for(const src of ["release-app-fea6fe4b45bec945.js"]) await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(new Error('页面程序加载超时，请重新加载')),20000);
       const script=document.createElement('script');script.src=src;
       script.onload=()=>{clearTimeout(timer);resolve();};

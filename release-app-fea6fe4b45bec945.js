@@ -1624,16 +1624,24 @@
   // Internal image identifiers belong to the evidence record, not consumer copy.
   // Keep the surrounding facts and qualifications intact.
   function consumerText(value) {
-    if (/^(?:无|暂无|待补|待补充|未填写|未记录|DATA_GAP|unknown|—|-)$/i.test(text(value))) return '';
-    return text(value)
-      .replace(/[（(]\s*\d{3}(?:[–-]\d{3})?\.(?:jpg|jpeg|png)\s*[「“]([^」”]+)[」”]\s*(?:原文)?\s*[）)]/gi, '（$1）')
-      .replace(/[（(]\s*(?:图\s*)?\d{3}(?:[–-]\d{3})?\.(?:jpg|jpeg|png)\s*(?:原文|页面原文)?\s*[）)]/gi, '')
-      .replace(/(?:图\s*)?\d{3}(?:[–-]\d{3})?\.(?:jpg|jpeg|png)/gi, '页面')
-      .replace(/图\s*\d{3}/g, '页面')
+    const raw = text(value);
+    if (/^(?:无|暂无|待补|待补充|未填写|未记录|DATA_GAP|unknown|—|-)$/i.test(raw)) return '';
+    if (/^(?:待补|待补充|待核|待核对)\s*[（(][^()（）]*[）)]\s*[。.;；]?$/i.test(raw)) return '';
+    const cleaned = raw
+      .replace(/(?:^|[;；]\s*)项目[:：]\s*页面声称[及与]出处[;；]?\s*/g, '')
+      .replace(/[（(]\s*\d{1,3}(?:[–-]\d{1,3})?\.(?:jpg|jpeg|png|webp)\s*[「“]([^」”]+)[」”]\s*(?:原文)?\s*[）)]/gi, '（$1）')
+      .replace(/[（(]\s*(?:图\s*)?\d{1,3}(?:[–-]\d{1,3})?\.(?:jpg|jpeg|png|webp)\s*(?:原文|页面原文)?\s*[）)]/gi, '')
+      .replace(/(?:图\s*)?\d{1,3}(?:[–-]\d{1,3})?\.(?:jpg|jpeg|png|webp)\s*[:：]?\s*/gi, '')
+      .replace(/图\s*\d{1,3}/g, '页面')
+      .replace(/[（(][^()（）]*(?:报告编号文字不清|待补|待核对|已录入蛋白列|未核实具体原件)[^()（）]*[）)]/g, '')
+      .replace(/(?:^|[;；,，。]\s*)[^;；。]*(?:该段未显示[,，]?待补|具体证书\/检测原件待补|进口登记号[^;；。]*待补|研发归属待补|具体资料未提供|不据此直接写成[^;；。]*)[;；。]?/g, '')
       .replace(/\bDATA_GAP\b/g, '未提供')
       .replace(/(?:本\s*)?SKU/g, '本款')
       .replace(/(?:[;；,，]\s*)?(?:不补工艺话术|不自行归类)[。.]?/g, '')
-      .replace(/页面页面/g, '页面');
+      .replace(/页面页面/g, '页面')
+      .replace(/^[;；,，\s]+|[;；,，\s]+$/g, '')
+      .replace(/[;；]{2,}/g, '；');
+    return /^(?:无|暂无|待补|待补充|未提供|—|-)?$/i.test(cleaned) ? '' : cleaned;
   }
   // Display-only: never used for identity matching or source write-back.
   const displayName = value => text(value).replace(/\s*[|｜]\s*/g, ' · ').replace(/\s+/g, ' ');
